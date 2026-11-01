@@ -1786,6 +1786,11 @@ components:
           description: Human-readable name of the path. Does not affect the path URL.
         useAbsoluteTimestamp:
           type: boolean
+        webrtcSkipTracks:
+          type: array
+          description: Codecs that are not sent over WebRTC. Recording and other protocols are not affected.
+          items:
+            $ref: "#/components/schemas/PathTrackCodec"
         whepBearerToken:
           type: string
           description: WHEP source

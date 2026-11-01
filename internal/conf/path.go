@@ -262,6 +262,9 @@ type Path struct {
 	// HLS
 	HLSVariant HLSVariant `json:"hlsVariant"`
 
+	// Codecs that are not sent over WebRTC. Recording and other protocols are not affected.
+	WebRTCSkipTracks WebRTCSkipTracks `json:"webrtcSkipTracks"`
+
 	// Authentication (deprecated)
 	PublishUser *Credential `json:"publishUser,omitempty" deprecated:"true"`
 	PublishPass *Credential `json:"publishPass,omitempty" deprecated:"true"`
@@ -462,17 +465,17 @@ func (pconf *Path) setDefaults() {
 	pconf.RunOnDemandCloseAfter = 10 * Duration(time.Second)
 }
 
-func normalizeRecordSkipTracks(tracks RecordSkipTracks) (RecordSkipTracks, error) {
+func normalizeTrackLabels(field string, tracks []formatlabel.Label) ([]formatlabel.Label, error) {
 	if len(tracks) == 0 {
 		return tracks, nil
 	}
 
-	out := make(RecordSkipTracks, 0, len(tracks))
+	out := make([]formatlabel.Label, 0, len(tracks))
 	seen := make(map[formatlabel.Label]struct{}, len(tracks))
 	for _, raw := range tracks {
 		label, ok := formatlabel.Parse(string(raw))
 		if !ok {
-			return nil, fmt.Errorf("invalid 'recordSkipTracks' value '%s'", raw)
+			return nil, fmt.Errorf("invalid '%s' value '%s'", field, raw)
 		}
 		if _, dup := seen[label]; dup {
 			continue
@@ -481,6 +484,16 @@ func normalizeRecordSkipTracks(tracks RecordSkipTracks) (RecordSkipTracks, error
 		out = append(out, label)
 	}
 	return out, nil
+}
+
+func normalizeRecordSkipTracks(tracks RecordSkipTracks) (RecordSkipTracks, error) {
+	out, err := normalizeTrackLabels("recordSkipTracks", tracks)
+	return RecordSkipTracks(out), err
+}
+
+func normalizeWebRTCSkipTracks(tracks WebRTCSkipTracks) (WebRTCSkipTracks, error) {
+	out, err := normalizeTrackLabels("webrtcSkipTracks", tracks)
+	return WebRTCSkipTracks(out), err
 }
 
 func newPath(defaults *Path, partial *OptionalPath) *Path {
@@ -977,6 +990,12 @@ func (pconf *Path) validate(
 		return err
 	}
 	pconf.RecordSkipTracks = normalized
+
+	normalizedWebRTC, err := normalizeWebRTCSkipTracks(pconf.WebRTCSkipTracks)
+	if err != nil {
+		return err
+	}
+	pconf.WebRTCSkipTracks = normalizedWebRTC
 
 	// Authentication (deprecated)
 

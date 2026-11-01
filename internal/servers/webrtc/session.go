@@ -23,6 +23,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/externalcmd"
+	"github.com/bluenviron/mediamtx/internal/formatlabel"
 	"github.com/bluenviron/mediamtx/internal/hooks"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/protocols/httpp"
@@ -532,7 +533,7 @@ func (s *session) runRead(req *initialRequestReq) (int, error) {
 
 	r := &stream.Reader{Parent: s}
 
-	err = webrtc.FromStream(res.Stream.OrigDesc, r, pc)
+	err = webrtc.FromStream(res.Stream.OrigDesc, r, pc, []formatlabel.Label(res.Path.SafeConf().WebRTCSkipTracks))
 	if err != nil {
 		return http.StatusBadRequest, err
 	}

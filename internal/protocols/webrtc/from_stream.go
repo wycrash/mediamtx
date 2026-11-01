@@ -68,14 +68,19 @@ func ptsDriftExceeded(pts uint32, firstPTS uint32, tolerance uint32) bool {
 	return delta > int32(tolerance) || delta < -int32(tolerance)
 }
 
+func formatSkipped(forma format.Format, skip []formatlabel.Label) bool {
+	return slices.Contains(skip, formatlabel.FormatToLabel(forma))
+}
+
 func setupVideoTrack(
 	desc *description.Session,
 	r *stream.Reader,
+	skip []formatlabel.Label,
 ) (*OutboundTrack, error) {
 	var av1Format *format.AV1
 	media := desc.FindFormat(&av1Format)
 
-	if av1Format != nil { //nolint:dupl
+	if av1Format != nil && !formatSkipped(av1Format, skip) { //nolint:dupl
 		track := &OutboundTrack{
 			Caps: webrtc.RTPCodecCapability{
 				MimeType:  webrtc.MimeTypeAV1,
@@ -120,7 +125,7 @@ func setupVideoTrack(
 	var vp9Format *format.VP9
 	media = desc.FindFormat(&vp9Format)
 
-	if vp9Format != nil {
+	if vp9Format != nil && !formatSkipped(vp9Format, skip) {
 		track := &OutboundTrack{
 			Caps: webrtc.RTPCodecCapability{
 				MimeType:    webrtc.MimeTypeVP9,
@@ -167,7 +172,7 @@ func setupVideoTrack(
 	var vp8Format *format.VP8
 	media = desc.FindFormat(&vp8Format)
 
-	if vp8Format != nil { //nolint:dupl
+	if vp8Format != nil && !formatSkipped(vp8Format, skip) { //nolint:dupl
 		track := &OutboundTrack{
 			Caps: webrtc.RTPCodecCapability{
 				MimeType:  webrtc.MimeTypeVP8,
@@ -212,7 +217,7 @@ func setupVideoTrack(
 	var h265Format *format.H265
 	media = desc.FindFormat(&h265Format)
 
-	if h265Format != nil { //nolint:dupl
+	if h265Format != nil && !formatSkipped(h265Format, skip) { //nolint:dupl
 		track := &OutboundTrack{
 			Caps: webrtc.RTPCodecCapability{
 				MimeType:    webrtc.MimeTypeH265,
@@ -268,7 +273,7 @@ func setupVideoTrack(
 	var h264Format *format.H264
 	media = desc.FindFormat(&h264Format)
 
-	if h264Format != nil { //nolint:dupl
+	if h264Format != nil && !formatSkipped(h264Format, skip) { //nolint:dupl
 		track := &OutboundTrack{
 			Caps: webrtc.RTPCodecCapability{
 				MimeType:    webrtc.MimeTypeH264,
@@ -328,11 +333,12 @@ func setupVideoTrack(
 func setupAudioTrack(
 	desc *description.Session,
 	r *stream.Reader,
+	skip []formatlabel.Label,
 ) (*OutboundTrack, error) {
 	var opusFormat *format.Opus
 	media := desc.FindFormat(&opusFormat)
 
-	if opusFormat != nil {
+	if opusFormat != nil && !formatSkipped(opusFormat, skip) {
 		var caps webrtc.RTPCodecCapability
 
 		switch opusFormat.ChannelCount {
@@ -413,7 +419,7 @@ func setupAudioTrack(
 	var g722Format *format.G722
 	media = desc.FindFormat(&g722Format)
 
-	if g722Format != nil {
+	if g722Format != nil && !formatSkipped(g722Format, skip) {
 		track := &OutboundTrack{
 			Caps: webrtc.RTPCodecCapability{
 				MimeType:  webrtc.MimeTypeG722,
@@ -445,7 +451,7 @@ func setupAudioTrack(
 	var g711Format *format.G711
 	media = desc.FindFormat(&g711Format)
 
-	if g711Format != nil {
+	if g711Format != nil && !formatSkipped(g711Format, skip) {
 		// These are the sample rates and channels supported by Chrome.
 		// Different sample rates and channels can be streamed too but we don't want compatibility issues.
 		// https://webrtc.googlesource.com/src/+/refs/heads/main/modules/audio_coding/codecs/pcm16b/audio_decoder_pcm16b.cc#23
@@ -614,7 +620,7 @@ func setupAudioTrack(
 	var lpcmFormat *format.LPCM
 	media = desc.FindFormat(&lpcmFormat)
 
-	if lpcmFormat != nil {
+	if lpcmFormat != nil && !formatSkipped(lpcmFormat, skip) {
 		if lpcmFormat.BitDepth != 16 {
 			return nil, fmt.Errorf("unsupported LPCM bit depth: %d", lpcmFormat.BitDepth)
 		}
@@ -702,11 +708,12 @@ func setupAudioTrack(
 func setupKLVDataChannel(
 	desc *description.Session,
 	r *stream.Reader,
+	skip []formatlabel.Label,
 ) (*OutboundDataChannel, error) {
 	var klvFormat *format.KLV
 	media := desc.FindFormat(&klvFormat)
 
-	if klvFormat != nil {
+	if klvFormat != nil && !formatSkipped(klvFormat, skip) {
 		dataChan := &OutboundDataChannel{
 			Label: "KLV",
 		}
@@ -729,13 +736,15 @@ func setupKLVDataChannel(
 	return nil, nil
 }
 
-// FromStream maps a MediaMTX stream to a WebRTC connection
+// FromStream maps a MediaMTX stream to a WebRTC connection.
+// Formats whose labels are listed in skip are omitted. A skipped codec does not fail the session.
 func FromStream(
 	desc *description.Session,
 	r *stream.Reader,
 	pc *PeerConnection,
+	skip []formatlabel.Label,
 ) error {
-	videoTrack, err := setupVideoTrack(desc, r)
+	videoTrack, err := setupVideoTrack(desc, r, skip)
 	if err != nil {
 		return err
 	}
@@ -744,7 +753,7 @@ func FromStream(
 		pc.OutboundTracks = append(pc.OutboundTracks, videoTrack)
 	}
 
-	audioTrack, err := setupAudioTrack(desc, r)
+	audioTrack, err := setupAudioTrack(desc, r, skip)
 	if err != nil {
 		return err
 	}
@@ -753,7 +762,7 @@ func FromStream(
 		pc.OutboundTracks = append(pc.OutboundTracks, audioTrack)
 	}
 
-	klvDataChan, err := setupKLVDataChannel(desc, r)
+	klvDataChan, err := setupKLVDataChannel(desc, r, skip)
 	if err != nil {
 		return err
 	}

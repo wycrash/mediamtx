@@ -12,6 +12,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/formatlabel"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	ptls "github.com/bluenviron/mediamtx/internal/protocols/tls"
 	pwebrtc "github.com/bluenviron/mediamtx/internal/protocols/webrtc"
@@ -26,6 +27,7 @@ type Dest struct {
 	DestFingerprint string
 	ReadTimeout     conf.Duration
 	BearerToken     string
+	SkipTracks      []formatlabel.Label
 	Parent          logger.Writer
 
 	mutex  sync.RWMutex
@@ -88,7 +90,7 @@ func (d *Dest) Run(ctx context.Context) error {
 	r := &stream.Reader{Parent: d}
 	pc := &pwebrtc.PeerConnection{}
 
-	err = pwebrtc.FromStream(d.Stream.OrigDesc, r, pc)
+	err = pwebrtc.FromStream(d.Stream.OrigDesc, r, pc, d.SkipTracks)
 	if err != nil {
 		return err
 	}

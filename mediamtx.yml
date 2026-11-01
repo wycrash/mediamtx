@@ -263,6 +263,7 @@ playbackTrustedProxies: []
 # - GET /{path}/preview.mp4                   (latest segment, same 1-frame MP4)
 # - GET /{path}/preview.jpeg                  (same as preview.mp4; native, no JPEG decode)
 # - GET /{path}/video.m3u8                    (live HLS alias of index.m3u8)
+# - GET /{path}/index.ll.m3u8                 (live HLS alias of index.m3u8)
 # - GET /{path}/video.fmp4.m3u8               (alias of index.m3u8)
 # - GET /{path}/embed.html                    (DVR player; query: dvr, autoplay, token, proto)
 # - GET /lib/dvrplayer/*                      (player JS/CSS; copied at go generate)
@@ -729,6 +730,19 @@ pathDefaults:
   # * lowLatency - uses Low-Latency HLS.
   # Can be overridden per path in "paths".
   hlsVariant: mpegts
+
+  ###############################################
+  # Default path settings -> WebRTC
+
+  # Codecs that are not sent over WebRTC (readers and WHIP forward).
+  # Recording, HLS, RTSP and other protocols are not affected.
+  # Names match recordSkipTracks. Empty = send every codec WebRTC supports.
+  # Available values are: AV1, VP9, VP8, H265, H264, MPEG-4 Video, MPEG-1/2 Video,
+  # M-JPEG, Opus, FLAC, Vorbis, MPEG-4 Audio, MPEG-4 Audio LATM, MPEG-1/2 Audio,
+  # AC3, Speex, G726, G722, G711, LPCM
+  # Compact aliases: MPEG4Video, MPEG1Video, MJPEG, MPEG4Audio, MPEG4AudioLATM, MPEG1Audio
+  webrtcSkipTracks: []
+  # webrtcSkipTracks: [LPCM]
 
   ###############################################
   # Default path settings -> Publisher source (when source is "publisher")

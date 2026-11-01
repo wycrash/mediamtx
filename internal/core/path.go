@@ -200,6 +200,7 @@ func (pa *path) initialize() {
 		PathName:          pa.name,
 		Matches:           pa.matches,
 		Forward:           pa.conf.Forward,
+		WebRTCSkipTracks:  pa.conf.WebRTCSkipTracks,
 		Parent:            pa,
 	}
 	pa.forwardManager.Initialize()
@@ -464,6 +465,7 @@ func (pa *path) doReloadConf(newConf *conf.Path) {
 	}
 
 	pa.forwardManager.ReloadConf(newConf.Forward)
+	pa.forwardManager.SetWebRTCSkipTracks(newConf.WebRTCSkipTracks)
 
 	if pa.recorder != nil &&
 		(newConf.Record != oldConf.Record ||

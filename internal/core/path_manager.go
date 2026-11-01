@@ -45,6 +45,7 @@ func pathConfCanBeUpdated(oldPathConf *conf.Path, newPathConf *conf.Path) bool {
 	clone.RecordHlsChunkDuration = newPathConf.RecordHlsChunkDuration
 	clone.RecordDeleteAfter = newPathConf.RecordDeleteAfter
 	clone.RecordSkipTracks = newPathConf.RecordSkipTracks
+	clone.WebRTCSkipTracks = newPathConf.WebRTCSkipTracks
 
 	clone.OnvifAddress = newPathConf.OnvifAddress
 	clone.OnvifUser = newPathConf.OnvifUser

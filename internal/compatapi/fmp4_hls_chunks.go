@@ -24,6 +24,9 @@ const (
 	hlsChunkMaxOvershoot   = 3
 	trunSampleFlagsPresent = 0x000400
 	trunFirstSampleFlags   = 0x000004
+	// ptsPastRecording matches the longest range-merge tolerance. A chunk PTS
+	// this far past the file's recording length is a DTS jump, not media time.
+	ptsPastRecording = 5 * time.Second
 )
 
 type fmp4MediaPart struct {
@@ -349,6 +352,350 @@ func groupHLSChunks(parts []fmp4MediaPart, target time.Duration) []hlsMediaChunk
 	}
 	out = append(out, makeHLSChunk(parts[start:]))
 	return out
+}
+
+// fitPartDurations replaces a fragment whose sample-duration sum is longer
+// than the file's recording length. The stored duration is a DTS jump, not
+// media time. The replacement is the gap to the next fragment when that gap
+// still fits in the file, otherwise the previous fragment, otherwise the
+// time left in the file. parts is not mutated.
+func fitPartDurations(parts []fmp4MediaPart, fileDur time.Duration) []fmp4MediaPart {
+	if fileDur <= 0 || len(parts) == 0 {
+		return parts
+	}
+	for _, p := range parts {
+		if p.Duration > fileDur {
+			return fitPartDurationsCopy(parts, fileDur)
+		}
+	}
+	return parts
+}
+
+func fitPartDurationsCopy(parts []fmp4MediaPart, fileDur time.Duration) []fmp4MediaPart {
+	out := append([]fmp4MediaPart(nil), parts...)
+	var elapsed, prev time.Duration
+	for i := range out {
+		d := out[i].Duration
+		if d > fileDur {
+			d = partDurationWithoutSamples(out, i, fileDur, elapsed, prev)
+			out[i].Duration = d
+		}
+		if d > 0 && d <= fileDur {
+			prev = d
+		}
+		elapsed += out[i].Duration
+	}
+	return out
+}
+
+func partDurationWithoutSamples(parts []fmp4MediaPart, i int, fileDur, elapsed, prev time.Duration) time.Duration {
+	if i+1 < len(parts) {
+		gap := parts[i+1].PTSStart - parts[i].PTSStart
+		if gap > 0 && gap <= fileDur {
+			return gap
+		}
+	}
+	if prev > 0 && elapsed+prev <= fileDur {
+		return prev
+	}
+	if left := fileDur - elapsed; left > 0 {
+		return left
+	}
+	if prev > 0 {
+		return prev
+	}
+	return 0
+}
+
+func chunksExceedFile(chunks []hlsMediaChunk, fileDur time.Duration) bool {
+	if fileDur <= 0 {
+		return false
+	}
+	for _, ch := range chunks {
+		if ch.Duration > fileDur {
+			return true
+		}
+	}
+	return false
+}
+
+func fitChunkDurations(chunks []hlsMediaChunk, fileDur time.Duration) []hlsMediaChunk {
+	if fileDur <= 0 || len(chunks) == 0 {
+		return chunks
+	}
+	parts := make([]fmp4MediaPart, len(chunks))
+	for i, ch := range chunks {
+		parts[i] = fmp4MediaPart{
+			Off:      ch.Off,
+			Duration: ch.Duration,
+			PTSStart: ch.PTSStart,
+		}
+	}
+	fitted := fitPartDurations(parts, fileDur)
+	if len(fitted) != len(chunks) {
+		return chunks
+	}
+	out := append([]hlsMediaChunk(nil), chunks...)
+	limit := fileDur + ptsPastRecording
+	for i := range out {
+		if fitted[i].Duration != out[i].Duration {
+			out[i].Duration = fitted[i].Duration
+		}
+		if out[i].PTSEnd > limit {
+			if out[i].PTSStart > 0 && out[i].PTSStart <= limit {
+				out[i].PTSEnd = out[i].PTSStart + out[i].Duration
+			} else {
+				out[i].PTSEnd = 0
+			}
+		}
+	}
+	return out
+}
+
+func longSampleTargets(parts, fitted []fmp4MediaPart) map[int64]time.Duration {
+	if len(parts) != len(fitted) {
+		return nil
+	}
+	var targets map[int64]time.Duration
+	for i := range parts {
+		if fitted[i].Duration == parts[i].Duration {
+			continue
+		}
+		if targets == nil {
+			targets = make(map[int64]time.Duration)
+		}
+		targets[parts[i].Off] = fitted[i].Duration
+	}
+	return targets
+}
+
+func targetsOverlap(targets map[int64]time.Duration, off, length int64) bool {
+	if len(targets) == 0 || length <= 0 {
+		return false
+	}
+	end := off + length
+	for partOff := range targets {
+		if partOff >= off && partOff < end {
+			return true
+		}
+	}
+	return false
+}
+
+func trackTimescales(tracks []*fmp4.InitTrack) map[uint32]uint32 {
+	out := make(map[uint32]uint32, len(tracks))
+	for _, tr := range tracks {
+		if tr == nil || tr.TimeScale == 0 {
+			continue
+		}
+		out[uint32(tr.ID)] = tr.TimeScale
+	}
+	return out
+}
+
+// patchMediaLongSamples rewrites sample durations that are longer than the
+// file so the served fragment matches the playlist. The file on disk is not
+// modified; media is the response buffer.
+func patchMediaLongSamples(media []byte, mediaOff int64, scales map[uint32]uint32, fileDur time.Duration, targetByOff map[int64]time.Duration) {
+	if len(targetByOff) == 0 || fileDur <= 0 || len(scales) == 0 {
+		return
+	}
+	i := 0
+	for i+8 <= len(media) {
+		size := int(binary.BigEndian.Uint32(media[i : i+4]))
+		if size < 8 || i+size > len(media) {
+			return
+		}
+		if string(media[i+4:i+8]) == "moof" {
+			if target, ok := targetByOff[mediaOff+int64(i)]; ok {
+				patchMoofLongSamples(media[i:i+size], scales, fileDur, target)
+			}
+		}
+		i += size
+	}
+}
+
+func patchMoofLongSamples(moof []byte, scales map[uint32]uint32, fileDur, target time.Duration) {
+	if len(moof) < 8 {
+		return
+	}
+	forBoxRange(moof[8:], func(typ string, box []byte) {
+		if typ == "traf" {
+			patchTrafLongSamples(box, scales, fileDur, target)
+		}
+	})
+}
+
+func patchTrafLongSamples(traf []byte, scales map[uint32]uint32, fileDur, target time.Duration) {
+	if len(traf) < 8 {
+		return
+	}
+	var (
+		trackID uint32
+		defDur  uint32
+		defOff  = -1
+		tfhdBox []byte
+	)
+	forBoxRange(traf[8:], func(typ string, box []byte) {
+		if typ != "tfhd" {
+			return
+		}
+		trackID, defDur, defOff = tfhdTrackFields(box)
+		tfhdBox = box
+	})
+	ts := scales[trackID]
+	if ts == 0 {
+		return
+	}
+	maxTicks := durationTicks(ts, fileDur)
+	if maxTicks == 0 {
+		return
+	}
+	targetTicks := durationTicks(ts, target)
+	explicit := false
+	forBoxRange(traf[8:], func(typ string, box []byte) {
+		if typ != "trun" {
+			return
+		}
+		if rewriteTrunLongSamples(box, defDur, maxTicks, targetTicks) {
+			explicit = true
+		}
+	})
+	if explicit || defOff < 0 || tfhdBox == nil || uint64(defDur) <= maxTicks {
+		return
+	}
+	repl := targetTicks
+	if repl == 0 || repl > maxTicks {
+		repl = maxTicks
+	}
+	if repl > 0xFFFFFFFF {
+		repl = 0xFFFFFFFF
+	}
+	binary.BigEndian.PutUint32(tfhdBox[defOff:defOff+4], uint32(repl))
+}
+
+func tfhdTrackFields(box []byte) (trackID uint32, defDur uint32, defOff int) {
+	defOff = -1
+	if len(box) < 16 {
+		return
+	}
+	flags := uint32(box[9])<<16 | uint32(box[10])<<8 | uint32(box[11])
+	trackID = binary.BigEndian.Uint32(box[12:16])
+	off := 16
+	if flags&0x1 != 0 {
+		off += 8
+	}
+	if flags&0x2 != 0 {
+		off += 4
+	}
+	if flags&0x8 != 0 && off+4 <= len(box) {
+		defDur = binary.BigEndian.Uint32(box[off : off+4])
+		defOff = off
+	}
+	return
+}
+
+func rewriteTrunLongSamples(trun []byte, defDur uint32, maxTicks, targetTicks uint64) bool {
+	offs, vals, ok := trunSampleDurations(trun)
+	if !ok {
+		return false
+	}
+	var sane uint64
+	longIdx := make([]int, 0, 1)
+	for i, stored := range vals {
+		v := stored
+		if v == 0 {
+			v = defDur
+		}
+		if uint64(v) > maxTicks {
+			longIdx = append(longIdx, i)
+			continue
+		}
+		sane += uint64(v)
+	}
+	if len(longIdx) == 0 {
+		return true
+	}
+	repl := uint64(0)
+	if targetTicks > sane {
+		repl = targetTicks - sane
+	}
+	if repl > maxTicks {
+		repl = maxTicks
+	}
+	if repl > 0xFFFFFFFF {
+		repl = 0xFFFFFFFF
+	}
+	for n, i := range longIdx {
+		put := uint32(0)
+		if n == 0 {
+			put = uint32(repl)
+		}
+		binary.BigEndian.PutUint32(trun[offs[i]:offs[i]+4], put)
+	}
+	return true
+}
+
+func trunSampleDurations(trun []byte) (offs []int, vals []uint32, ok bool) {
+	if len(trun) < 16 {
+		return nil, nil, false
+	}
+	flags := uint32(trun[9])<<16 | uint32(trun[10])<<8 | uint32(trun[11])
+	if flags&0x100 == 0 {
+		return nil, nil, false
+	}
+	count := binary.BigEndian.Uint32(trun[12:16])
+	if count == 0 || count > 1_000_000 {
+		return nil, nil, false
+	}
+	off := 16
+	if flags&0x1 != 0 {
+		off += 4
+	}
+	if flags&0x4 != 0 {
+		off += 4
+	}
+	entry := 4
+	if flags&0x200 != 0 {
+		entry += 4
+	}
+	if flags&0x400 != 0 {
+		entry += 4
+	}
+	if flags&0x800 != 0 {
+		entry += 4
+	}
+	need := off + int(count)*entry
+	if need < off || need > len(trun) {
+		return nil, nil, false
+	}
+	offs = make([]int, count)
+	vals = make([]uint32, count)
+	for i := range offs {
+		offs[i] = off
+		vals[i] = binary.BigEndian.Uint32(trun[off : off+4])
+		off += entry
+	}
+	return offs, vals, true
+}
+
+func durationTicks(timescale uint32, d time.Duration) uint64 {
+	if timescale == 0 || d <= 0 {
+		return 0
+	}
+	return uint64(timescale) * uint64(d) / uint64(time.Second)
+}
+
+func forBoxRange(buf []byte, fn func(typ string, box []byte)) {
+	i := 0
+	for i+8 <= len(buf) {
+		size := int(binary.BigEndian.Uint32(buf[i : i+4]))
+		if size < 8 || i+size > len(buf) {
+			return
+		}
+		fn(string(buf[i+4:i+8]), buf[i:i+size])
+		i += size
+	}
 }
 
 func makeHLSChunk(parts []fmp4MediaPart) hlsMediaChunk {

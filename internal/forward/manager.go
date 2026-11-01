@@ -29,6 +29,7 @@ type Manager struct {
 	PathName          string
 	Matches           []string
 	Forward           conf.Forward
+	WebRTCSkipTracks  conf.WebRTCSkipTracks
 	Parent            ManagerParent
 
 	mutex        sync.RWMutex
@@ -61,10 +62,24 @@ func (m *Manager) createDestHandler(pos int, conf conf.ForwardDest) *DestHandler
 		UDPMaxPayloadSize: m.UDPMaxPayloadSize,
 		PathName:          m.PathName,
 		Matches:           m.Matches,
+		WebRTCSkipTracks:  m.WebRTCSkipTracks,
 		Parent:            m,
 	}
 	handler.initialize()
 	return handler
+}
+
+// SetWebRTCSkipTracks updates codecs omitted from WebRTC forward destinations.
+// A destination that is already connected keeps its current tracks until it reconnects.
+func (m *Manager) SetWebRTCSkipTracks(tracks conf.WebRTCSkipTracks) {
+	m.mutex.Lock()
+	m.WebRTCSkipTracks = tracks
+	handlers := append([]*DestHandler(nil), m.destHandlers...)
+	m.mutex.Unlock()
+
+	for _, handler := range handlers {
+		handler.setWebRTCSkipTracks(tracks)
+	}
 }
 
 // ReloadConf reloads statically-configured destinations.

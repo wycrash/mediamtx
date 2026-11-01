@@ -14,6 +14,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/formatlabel"
 	forwardmoq "github.com/bluenviron/mediamtx/internal/forward/moq"
 	forwardrtmp "github.com/bluenviron/mediamtx/internal/forward/rtmp"
 	forwardrtsp "github.com/bluenviron/mediamtx/internal/forward/rtsp"
@@ -109,19 +110,21 @@ type DestHandler struct {
 	UDPMaxPayloadSize int
 	PathName          string
 	Matches           []string
+	WebRTCSkipTracks  conf.WebRTCSkipTracks
 	Parent            logger.Writer
 
 	ctx       context.Context
 	ctxCancel func()
 
-	uuid       uuid.UUID
-	created    time.Time
-	typ        defs.APIForwardDestType
-	protocol   defs.APIForwardDestProtocol //nolint:staticcheck
-	mutex      sync.RWMutex
-	state      defs.APIForwardDestState
-	lastError  string
-	activeDest Dest
+	uuid             uuid.UUID
+	created          time.Time
+	typ              defs.APIForwardDestType
+	protocol         defs.APIForwardDestProtocol //nolint:staticcheck
+	mutex            sync.RWMutex
+	webRTCSkipTracks conf.WebRTCSkipTracks
+	state            defs.APIForwardDestState
+	lastError        string
+	activeDest       Dest
 
 	done chan struct{}
 }
@@ -132,6 +135,13 @@ func (h *DestHandler) initialize() {
 	h.typ = destType(h.Conf.Dest)
 	h.protocol = destProtocol(h.Conf.Dest)
 	h.state = defs.APIForwardDestStateIdle
+	h.webRTCSkipTracks = h.WebRTCSkipTracks
+}
+
+func (h *DestHandler) setWebRTCSkipTracks(tracks conf.WebRTCSkipTracks) {
+	h.mutex.Lock()
+	h.webRTCSkipTracks = tracks
+	h.mutex.Unlock()
 }
 
 func (h *DestHandler) start(strm *stream.Stream) {
@@ -199,6 +209,10 @@ func (h *DestHandler) run(strm *stream.Stream) {
 func (h *DestHandler) runOnce(strm *stream.Stream) error {
 	resolvedDest := resolveDest(h.Conf.Dest, h.PathName, h.Matches)
 
+	h.mutex.RLock()
+	skipTracks := h.webRTCSkipTracks
+	h.mutex.RUnlock()
+
 	var dest Dest
 
 	switch h.typ {
@@ -246,6 +260,7 @@ func (h *DestHandler) runOnce(strm *stream.Stream) error {
 			DestFingerprint: h.Conf.DestFingerprint,
 			ReadTimeout:     h.ReadTimeout,
 			BearerToken:     h.Conf.WHIPBearerToken,
+			SkipTracks:      []formatlabel.Label(skipTracks),
 			Parent:          h,
 		}
 

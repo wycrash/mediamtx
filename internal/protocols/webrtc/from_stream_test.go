@@ -10,6 +10,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/formatlabel"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/protocols/webrtc"
 	"github.com/bluenviron/mediamtx/internal/stream"
@@ -31,7 +32,7 @@ func TestFromStreamNoSupportedCodecs(t *testing.T) {
 
 	pc := &webrtc.PeerConnection{}
 
-	err := webrtc.FromStream(desc, r, pc)
+	err := webrtc.FromStream(desc, r, pc, nil)
 	require.ErrorContains(t, err, "the stream doesn't contain any supported codec")
 }
 
@@ -61,10 +62,47 @@ func TestFromStreamSkipUnsupportedTracks(t *testing.T) {
 
 	pc := &webrtc.PeerConnection{}
 
-	err := webrtc.FromStream(desc, r, pc)
+	err := webrtc.FromStream(desc, r, pc, nil)
 	require.NoError(t, err)
 
 	require.Equal(t, 1, n)
+}
+
+func TestFromStreamSkipConfiguredTracks(t *testing.T) {
+	desc := &description.Session{Medias: []*description.Media{
+		{
+			Type:    description.MediaTypeVideo,
+			Formats: []format.Format{&format.H264{PacketizationMode: 1}},
+		},
+		{
+			Type: description.MediaTypeAudio,
+			Formats: []format.Format{&format.LPCM{
+				PayloadTyp:   96,
+				BitDepth:     24,
+				SampleRate:   44100,
+				ChannelCount: 1,
+			}},
+		},
+	}}
+
+	var logs []string
+	r := &stream.Reader{
+		Parent: test.Logger(func(_ logger.Level, format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}),
+	}
+	pc := &webrtc.PeerConnection{}
+
+	err := webrtc.FromStream(desc, r, pc, []formatlabel.Label{formatlabel.LPCM})
+	require.NoError(t, err)
+	require.Equal(t, []string{"skipping track 2 (LPCM)"}, logs)
+	require.Len(t, pc.OutboundTracks, 1)
+	require.Equal(t, "video/H264", pc.OutboundTracks[0].Caps.MimeType)
+
+	pc = &webrtc.PeerConnection{}
+	r = &stream.Reader{Parent: test.NilLogger}
+	err = webrtc.FromStream(desc, r, pc, nil)
+	require.EqualError(t, err, "unsupported LPCM bit depth: 24")
 }
 
 func TestFromStream(t *testing.T) {
@@ -79,7 +117,7 @@ func TestFromStream(t *testing.T) {
 			pc := &webrtc.PeerConnection{}
 			r := &stream.Reader{Parent: test.NilLogger}
 
-			err := webrtc.FromStream(desc, r, pc)
+			err := webrtc.FromStream(desc, r, pc, nil)
 			require.NoError(t, err)
 
 			require.Equal(t, ca.webrtcCaps, pc.OutboundTracks[0].Caps)
@@ -186,7 +224,7 @@ func TestFromStreamResampleAudio(t *testing.T) {
 
 			r := &stream.Reader{Parent: nil}
 
-			err = webrtc.FromStream(strm.OrigDesc, r, pcPublisher)
+			err = webrtc.FromStream(strm.OrigDesc, r, pcPublisher, nil)
 			require.NoError(t, err)
 
 			err = pcPublisher.Start()
@@ -404,7 +442,7 @@ func TestFromStreamDoesNotMutateSharedRTPPackets(t *testing.T) {
 
 			r := &stream.Reader{Parent: test.NilLogger}
 
-			err = webrtc.FromStream(strm.OrigDesc, r, pcPublisher)
+			err = webrtc.FromStream(strm.OrigDesc, r, pcPublisher, nil)
 			require.NoError(t, err)
 
 			err = pcPublisher.Start()

@@ -442,3 +442,30 @@ func (idx *Index) hlsSliceRange(pathName, fpath string, off int64, n int, fileSi
 	}
 	return hlsChunkByteRange(chunks, off, n, fileSize)
 }
+
+// recordingLimit is the file's recording length used to ignore a sample
+// duration longer than the file. A poisoned fMP4 duration loses to the gap
+// before the next file when that gap still fits in one segment.
+func (idx *Index) recordingLimit(pathName, fpath string) time.Duration {
+	if idx == nil || pathName == "" || fpath == "" {
+		return 0
+	}
+	name := filepath.Base(fpath)
+	idx.mutex.RLock()
+	defer idx.mutex.RUnlock()
+	pe := idx.paths[pathName]
+	if pe == nil {
+		return 0
+	}
+	for i, s := range pe.segments {
+		if s == nil || s.Name() != name {
+			continue
+		}
+		var next time.Duration
+		if i+1 < len(pe.segments) && pe.segments[i+1] != nil {
+			next = nextStartDelta(s.Start, pe.segments[i+1].Start)
+		}
+		return trustedSegDuration(s.fmp4.Duration, next, pe.segmentDuration)
+	}
+	return 0
+}

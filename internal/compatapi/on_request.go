@@ -704,7 +704,18 @@ func serveFMP4ArchivePart(ctx *gin.Context, fpath string, idx *Index, pathName s
 
 	name = strings.TrimSuffix(name, ".mp4") + "_media.mp4"
 	needRewrite := len(drop) > 0 || startSeq != 0 || tdMs != 0
-	if !needRewrite {
+	var sampleTargets map[int64]time.Duration
+	fileLimit := time.Duration(0)
+	if idx != nil {
+		fileLimit = idx.recordingLimit(pathName, fpath)
+	}
+	if fileLimit > 0 && init != nil {
+		if parts, err2 := loadFMP4MediaParts(fpath); err2 == nil {
+			sampleTargets = longSampleTargets(parts, fitPartDurations(parts, fileLimit))
+		}
+	}
+	needSamplePatch := targetsOverlap(sampleTargets, mediaOff, mediaLen)
+	if !needRewrite && !needSamplePatch {
 		section := io.NewSectionReader(f, mediaOff, mediaLen)
 		http.ServeContent(ctx.Writer, ctx.Request, name, fi.ModTime(), section)
 		return nil
@@ -713,6 +724,9 @@ func serveFMP4ArchivePart(ctx *gin.Context, fpath string, idx *Index, pathName s
 	media := make([]byte, mediaLen)
 	if _, err = f.ReadAt(media, mediaOff); err != nil {
 		return err
+	}
+	if needSamplePatch {
+		patchMediaLongSamples(media, mediaOff, trackTimescales(init.Tracks), fileLimit, sampleTargets)
 	}
 
 	var trackOffsets map[uint32]uint64
@@ -733,7 +747,7 @@ func serveFMP4ArchivePart(ctx *gin.Context, fpath string, idx *Index, pathName s
 }
 
 func rewriteLivePlaylistPath(p string) string {
-	for _, alias := range []string{"/index.fmp4.m3u8", "/video.fmp4.m3u8", "/video.m3u8"} {
+	for _, alias := range []string{"/index.ll.m3u8", "/index.fmp4.m3u8", "/video.fmp4.m3u8", "/video.m3u8"} {
 		if strings.HasSuffix(p, alias) {
 			return strings.TrimSuffix(p, alias) + "/index.m3u8"
 		}

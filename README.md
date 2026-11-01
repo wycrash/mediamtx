@@ -31,3 +31,7 @@ _MediaMTX DVR_ fork [MediaMTX](https://github.com/bluenviron/mediamtx) is a read
 - Compatible with Linux, Windows and macOS, does not require any dependency or interpreter, it's a single executable
 - ...and many [others](https://mediamtx.org/docs/kickoff/introduction).
 
+% \. "$HOME/.nvm/nvm.sh"  
+go generate ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build .
+

@@ -3,6 +3,7 @@ package compatapi
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -337,6 +338,7 @@ type fmp4PlaylistSeg struct {
 	start     time.Time
 	duration  time.Duration
 	ptsEnd    time.Duration // last sample PTS+dur; set only on sliced HLS chunks
+	fileLimit time.Duration // recording length; sample durations above this are ignored
 	moofCount uint32
 	tracks    []*fmp4.InitTrack
 	off       int64
@@ -359,7 +361,7 @@ func generateM3U8FMP4(
 	timeOffsetMinutes int,
 ) string {
 	infos := make([]fmp4PlaylistSeg, 0, len(segments))
-	for _, seg := range segments {
+	for i, seg := range segments {
 		meta, tracks, err := inspectFMP4Segment(seg.Fpath)
 		if err != nil {
 			continue
@@ -367,11 +369,16 @@ func generateM3U8FMP4(
 		if meta.Duration <= 0 {
 			continue
 		}
+		var next time.Duration
+		if i+1 < len(segments) {
+			next = nextStartDelta(seg.Start, segments[i+1].Start)
+		}
 		infos = append(infos, fmp4PlaylistSeg{
 			name:      filepath.Base(seg.Fpath),
 			fpath:     seg.Fpath,
 			start:     seg.Start,
 			duration:  meta.Duration,
+			fileLimit: trustedSegDuration(meta.Duration, next, segmentDuration),
 			moofCount: meta.MoofCount,
 			tracks:    tracks,
 		})
@@ -397,11 +404,16 @@ func generateM3U8FMP4Indexed(
 		if dur <= 0 {
 			continue
 		}
+		var next time.Duration
+		if i+1 < len(segs) {
+			next = nextStartDelta(seg.Start, segs[i+1].Start)
+		}
 		infos = append(infos, fmp4PlaylistSeg{
 			name:      seg.Name(),
 			fpath:     seg.Fpath(),
 			start:     seg.Start,
 			duration:  dur,
+			fileLimit: trustedSegDuration(dur, next, segmentDuration),
 			moofCount: seg.fmp4.MoofCount,
 			tracks:    seg.tracks(),
 			chunks:    seg.fmp4.Chunks,
@@ -433,6 +445,7 @@ func generateM3U8FMP4Timeshift(
 			fpath:     seg.Fpath(),
 			start:     seg.Start,
 			duration:  dur,
+			fileLimit: dur,
 			moofCount: seg.fmp4.MoofCount,
 			tracks:    seg.tracks(),
 			chunks:    seg.fmp4.Chunks,
@@ -461,6 +474,17 @@ func expandFMP4PlaylistSeg(info fmp4PlaylistSeg, chunkDuration time.Duration) []
 	if !shouldSliceFMP4(info.duration, chunkDuration) {
 		return []fmp4PlaylistSeg{info}
 	}
+	if len(info.chunks) > 1 && chunksExceedFile(info.chunks, info.fileLimit) {
+		if info.fpath != "" {
+			if _, err := os.Stat(info.fpath); err == nil {
+				info.chunks = nil
+				info.noScan = false
+			}
+		}
+		if len(info.chunks) > 1 {
+			info.chunks = fitChunkDurations(info.chunks, info.fileLimit)
+		}
+	}
 	if len(info.chunks) > 1 {
 		return playlistSegsFromChunks(info)
 	}
@@ -471,6 +495,7 @@ func expandFMP4PlaylistSeg(info fmp4PlaylistSeg, chunkDuration time.Duration) []
 	if err != nil || len(parts) == 0 {
 		return []fmp4PlaylistSeg{info}
 	}
+	parts = fitPartDurations(parts, info.fileLimit)
 	chunks := groupHLSChunks(parts, chunkDuration)
 	if len(chunks) <= 1 {
 		return []fmp4PlaylistSeg{info}
@@ -795,13 +820,31 @@ func writeM3U8FMP4Timeshift(
 }
 
 // nextFileTdMs is the offset of the next playlist item.
-// Unsliced 5s files keep the old EXTINF sum. Sliced long files use the last
-// sample PTS+duration of the current file (tfdt), not the sum of chunk EXTINF.
+// Unsliced files keep the EXTINF sum. Sliced files use the last sample
+// PTS+duration, unless that PTS runs past the file's recording length
+// (a DTS jump stored as a sample duration). Then the EXTINF sum is used.
 func nextFileTdMs(fileTdMs, tdMs int64, info fmp4PlaylistSeg) int64 {
-	if info.n > 0 && info.ptsEnd > 0 {
-		return fileTdMs + durationToTdMs(info.ptsEnd)
+	if info.n > 0 && info.ptsEnd > 0 && ptsWithinRecording(info.ptsEnd, info.fileLimit) {
+		next := fileTdMs + durationToTdMs(info.ptsEnd)
+		if next >= tdMs {
+			return next
+		}
 	}
 	return tdMs + info.duration.Milliseconds()
+}
+
+func ptsWithinRecording(ptsEnd, fileLimit time.Duration) bool {
+	if fileLimit <= 0 {
+		return true
+	}
+	return ptsEnd <= fileLimit+ptsPastRecording
+}
+
+func nextStartDelta(curr, next time.Time) time.Duration {
+	if curr.IsZero() || next.IsZero() || !next.After(curr) {
+		return 0
+	}
+	return next.Sub(curr)
 }
 
 func mergeURIQuery(uri, extraQuery string) string {

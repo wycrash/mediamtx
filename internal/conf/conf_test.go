@@ -63,6 +63,7 @@ func TestConfFromFile(t *testing.T) {
 			RecordHlsChunkDuration:     Duration(5 * time.Second),
 			RecordDeleteAfter:          86400000000000,
 			RecordSkipTracks:           RecordSkipTracks{},
+			WebRTCSkipTracks:           WebRTCSkipTracks{},
 			HLSVariant:                 HLSVariant(gohlslib.MuxerVariantLowLatency),
 			RTSPUDPSourcePortRange:     []uint{32768, 60999},
 			MoQTransport:               MoQTransportQUIC,
@@ -693,6 +694,13 @@ func TestConfErrors(t *testing.T) {
 			`invalid 'recordSkipTracks' value 'no-such-codec'`,
 		},
 		{
+			"invalid webrtc skip tracks",
+			"paths:\n" +
+				"  my_path:\n" +
+				"    webrtcSkipTracks: [LPCM, no-such-codec]\n",
+			`invalid 'webrtcSkipTracks' value 'no-such-codec'`,
+		},
+		{
 			"missing rtpAddress with UDP and no encryption",
 			"rtspEncryption: \"no\"\n" +
 				"rtspTransports: [udp]\n" +
@@ -1257,6 +1265,30 @@ func TestConfRecordSkipTracks(t *testing.T) {
 		formatlabel.LPCM,
 		formatlabel.MPEG4Audio,
 	}, cnf.Paths["cam1"].RecordSkipTracks)
+}
+
+func TestConfWebRTCSkipTracks(t *testing.T) {
+	tmpf := createTempFile(t, []byte(
+		"pathDefaults:\n"+
+			"  webrtcSkipTracks: [LPCM]\n"+
+			"paths:\n"+
+			"  cam1:\n"+
+			"    webrtcSkipTracks: [G711, LPCM, MPEG4Audio, G711]\n"+
+			"  cam2:\n"))
+
+	cnf, _, err := Load(tmpf, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, WebRTCSkipTracks{
+		formatlabel.LPCM,
+	}, cnf.PathDefaults.WebRTCSkipTracks)
+	require.Equal(t, WebRTCSkipTracks{
+		formatlabel.G711,
+		formatlabel.LPCM,
+		formatlabel.MPEG4Audio,
+	}, cnf.Paths["cam1"].WebRTCSkipTracks)
+	require.Equal(t, WebRTCSkipTracks{
+		formatlabel.LPCM,
+	}, cnf.Paths["cam2"].WebRTCSkipTracks)
 }
 
 func TestAlwaysAvailableFileErrorMagicBytes(t *testing.T) {
