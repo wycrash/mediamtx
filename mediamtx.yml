@@ -318,9 +318,6 @@ onvifReconnectPause: 5s
 onvifEventQueue: 256
 # fsync the event journal after this many records, or after one second.
 onvifEventSyncEvery: 32
-# Topic filter. Empty uses the built-in motion, line, field, input and tamper set.
-# "*" subscribes to every topic.
-onvifEventTopics: []
 
 ###############################################
 # Global settings -> RTSP server
@@ -1026,6 +1023,9 @@ pathDefaults:
   onvifPass:
   # Subscribe to events. Ignored when onvifAddress is empty.
   onvifEvents: false
+  # Topic filter for this camera. Empty uses the built-in motion, line, field, input and tamper set.
+  # "*" subscribes to every topic. Set this only on the path that has onvifAddress.
+  onvifEventTopics: []
   # Name of the path that owns the camera. Do not set together with onvifAddress.
   onvifPath:
   # Command to run when a stored event edge is written.

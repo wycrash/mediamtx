@@ -68,7 +68,7 @@ func rewriteFMP4MediaForHLS(
 	media []byte,
 	drop map[uint32]struct{},
 	startSeq uint32,
-	trackOffsets map[uint32]uint64,
+	trackOffsets map[uint32]int64,
 ) ([]byte, error) {
 	var parts fmp4.Parts
 	if err := parts.Unmarshal(media); err != nil {
@@ -82,8 +82,8 @@ func rewriteFMP4MediaForHLS(
 			if _, skip := drop[uint32(tr.ID)]; skip {
 				continue
 			}
-			if off := trackOffsets[uint32(tr.ID)]; off > 0 {
-				tr.BaseTime += off
+			if off := trackOffsets[uint32(tr.ID)]; off != 0 {
+				tr.BaseTime = shiftDecodeTime(tr.BaseTime, off)
 			}
 			kept = append(kept, tr)
 		}

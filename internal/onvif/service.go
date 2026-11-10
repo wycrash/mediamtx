@@ -25,9 +25,6 @@ type settings struct {
 	opts            SubscribeOpts
 	reconnect       time.Duration
 	queue           int
-	filter          string
-	allow           []string
-	all             bool
 }
 
 type sessionSpec struct {
@@ -487,7 +484,6 @@ func (s *Service) Status() Status {
 }
 
 func (s *Service) applyLocked(c *conf.Conf) {
-	filter, allow, all := ResolveTopics(c.OnvifEventTopics)
 	s.cfg = settings{
 		discoverTimeout: time.Duration(c.OnvifDiscoveryTimeout),
 		iface:           c.OnvifDiscoveryInterface,
@@ -499,9 +495,6 @@ func (s *Service) applyLocked(c *conf.Conf) {
 		},
 		reconnect: time.Duration(c.OnvifReconnectPause),
 		queue:     c.OnvifEventQueue,
-		filter:    filter,
-		allow:     allow,
-		all:       all,
 	}
 	if s.cfg.queue < 1 {
 		s.cfg.queue = 1
@@ -521,15 +514,16 @@ func (s *Service) wantLocked() map[string]sessionSpec {
 		if pathConf == nil || !pathConf.Enabled || pathConf.OnvifAddress == "" || !pathConf.OnvifEvents {
 			continue
 		}
+		filter, allow, all := ResolveTopics(pathConf.OnvifEventTopics)
 		want[name] = sessionSpec{
 			name:              name,
 			address:           pathConf.OnvifAddress,
 			user:              pathConf.OnvifUser,
 			pass:              pathConf.OnvifPass,
 			layout:            eventstore.LayoutFor(pathConf),
-			filter:            s.cfg.filter,
-			allow:             s.cfg.allow,
-			all:               s.cfg.all,
+			filter:            filter,
+			allow:             allow,
+			all:               all,
 			opts:              s.cfg.opts,
 			reconnect:         s.cfg.reconnect,
 			queue:             s.cfg.queue,

@@ -1265,7 +1265,6 @@ func (p *Core) closeResourcesFrom(currentConf *conf.Conf, newConf *conf.Conf) {
 		newConf.OnvifReconnectPause != currentConf.OnvifReconnectPause ||
 		newConf.OnvifEventQueue != currentConf.OnvifEventQueue ||
 		newConf.OnvifEventSyncEvery != currentConf.OnvifEventSyncEvery ||
-		!slices.Equal(newConf.OnvifEventTopics, currentConf.OnvifEventTopics) ||
 		newConf.RTSPAddress != currentConf.RTSPAddress
 	if !closeOnvif && p.onvifService != nil &&
 		(newConf.OnvifDebug != currentConf.OnvifDebug || !reflect.DeepEqual(newConf.Paths, currentConf.Paths)) {

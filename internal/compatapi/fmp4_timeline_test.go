@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4/seekablebuffer"
 	mcodecs "github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
 	"github.com/stretchr/testify/require"
 )
@@ -68,7 +69,7 @@ func TestInspectFMP4SegmentReadsDurationAndMoofCount(t *testing.T) {
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 	media := append([]byte(nil), raw[initSize:]...)
-	require.NoError(t, patchFMP4MediaTimeline(media, 10, map[uint32]uint64{1: 5000}))
+	require.NoError(t, patchFMP4MediaTimeline(media, 10, map[uint32]int64{1: 5000}))
 
 	i := bytes.Index(media, []byte("mfhd"))
 	require.GreaterOrEqual(t, i, 0)
@@ -76,4 +77,42 @@ func TestInspectFMP4SegmentReadsDurationAndMoofCount(t *testing.T) {
 	i = bytes.Index(media, []byte("tfdt"))
 	require.GreaterOrEqual(t, i, 0)
 	require.Equal(t, uint64(5000), binary.BigEndian.Uint64(media[i+8:i+16]))
+}
+
+func TestShiftDecodeTime(t *testing.T) {
+	require.Equal(t, uint64(150), shiftDecodeTime(100, 50))
+	require.Equal(t, uint64(50), shiftDecodeTime(100, -50))
+	require.Equal(t, uint64(0), shiftDecodeTime(100, -500))
+}
+
+func TestFMP4DurationFromMoofPrefersVideo(t *testing.T) {
+	var buf seekablebuffer.Buffer
+	require.NoError(t, (&fmp4.Part{
+		SequenceNumber: 1,
+		Tracks: []*fmp4.PartTrack{
+			{
+				ID:       1,
+				BaseTime: 0,
+				Samples:  []*fmp4.Sample{{Duration: 1000, Payload: []byte{1}}},
+			},
+			{
+				ID:       2,
+				BaseTime: 0,
+				Samples:  []*fmp4.Sample{{Duration: 16000, Payload: []byte{2, 3}}},
+			},
+		},
+	}).Marshal(&buf))
+	raw := buf.Bytes()
+	moof := raw[:binary.BigEndian.Uint32(raw[0:4])]
+
+	tracks := []*fmp4.InitTrack{
+		{ID: 1, TimeScale: 1000, Codec: &mcodecs.H264{}},
+		{ID: 2, TimeScale: 8000, Codec: &mcodecs.LPCM{SampleRate: 8000, BitDepth: 16, ChannelCount: 1}},
+	}
+	require.Equal(t, time.Second, fmp4DurationFromMoof(moof, tracks))
+
+	audioOnly := []*fmp4.InitTrack{
+		{ID: 2, TimeScale: 8000, Codec: &mcodecs.LPCM{SampleRate: 8000, BitDepth: 16, ChannelCount: 1}},
+	}
+	require.Equal(t, 2*time.Second, fmp4DurationFromMoof(moof, audioOnly))
 }

@@ -391,13 +391,14 @@ type Path struct {
 	// ONVIF. The path with onvifAddress owns the subscription.
 	// A second stream sets onvifPath to that path's name.
 
-	OnvifAddress      string `json:"onvifAddress"`      // Device service URL, for example http://192.168.1.100:8000. This path owns the subscription and the event journal.
-	OnvifUser         string `json:"onvifUser"`         // ONVIF username.
-	OnvifPass         string `json:"onvifPass"`         // ONVIF password.
-	OnvifEvents       bool   `json:"onvifEvents"`       // Subscribe to events. Ignored when onvifAddress is empty.
-	OnvifPath         string `json:"onvifPath"`         // Name of the path that owns the camera. Mutually exclusive with onvifAddress.
-	RunOnEvent        string `json:"runOnEvent"`        // Command run once for each stored event edge.
-	RunOnEventRestart bool   `json:"runOnEventRestart"` // Restart the command if it exits.
+	OnvifAddress      string   `json:"onvifAddress"`      // Device service URL, for example http://192.168.1.100:8000. This path owns the subscription and the event journal.
+	OnvifUser         string   `json:"onvifUser"`         // ONVIF username.
+	OnvifPass         string   `json:"onvifPass"`         // ONVIF password.
+	OnvifEvents       bool     `json:"onvifEvents"`       // Subscribe to events. Ignored when onvifAddress is empty.
+	OnvifEventTopics  []string `json:"onvifEventTopics"`  // Topic filter for this camera. Empty uses the built-in set. "*" subscribes to every topic. Requires onvifAddress.
+	OnvifPath         string   `json:"onvifPath"`         // Name of the path that owns the camera. Mutually exclusive with onvifAddress.
+	RunOnEvent        string   `json:"runOnEvent"`        // Command run once for each stored event edge.
+	RunOnEventRestart bool     `json:"runOnEventRestart"` // Restart the command if it exits.
 }
 
 func (pconf *Path) setDefaults() {
@@ -1104,6 +1105,9 @@ func (pconf *Path) validateOnvif(conf *Conf, name string) error {
 	}
 	if pconf.OnvifAddress != "" && pconf.OnvifPath != "" {
 		return fmt.Errorf("'onvifAddress' and 'onvifPath' cannot be used together")
+	}
+	if len(pconf.OnvifEventTopics) > 0 && pconf.OnvifAddress == "" {
+		return fmt.Errorf("'onvifEventTopics' requires 'onvifAddress'")
 	}
 	if pconf.OnvifAddress != "" {
 		endpoint, key, err := ParseOnvifAddress(pconf.OnvifAddress)

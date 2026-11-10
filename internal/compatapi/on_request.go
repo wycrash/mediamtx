@@ -382,7 +382,8 @@ func (s *Server) onArchivePlaylist(
 	segDur := time.Duration(pathConf.RecordSegmentDuration)
 	chunkDur := time.Duration(pathConf.RecordHlsChunkDuration)
 	body := appendQueryToPlaylistURIs(
-		GenerateArchiveM3U8Indexed(pathConf.RecordFormat, windowed, segDur, chunkDur, s.TimeOffsetMinutes, start),
+		GenerateArchiveWindowM3U8Indexed(pathConf.RecordFormat, windowed, segDur, chunkDur,
+			s.TimeOffsetMinutes, start, start.Add(duration)),
 		playlistAuthQuery(ctx),
 	)
 
@@ -696,7 +697,7 @@ func serveFMP4ArchivePart(ctx *gin.Context, fpath string, idx *Index, pathName s
 	}
 	if tdStr != "" {
 		tdMs, err = strconv.ParseInt(tdStr, 10, 64)
-		if err != nil || tdMs < 0 {
+		if err != nil {
 			ctx.AbortWithStatus(http.StatusBadRequest)
 			return nil
 		}
@@ -729,8 +730,8 @@ func serveFMP4ArchivePart(ctx *gin.Context, fpath string, idx *Index, pathName s
 		patchMediaLongSamples(media, mediaOff, trackTimescales(init.Tracks), fileLimit, sampleTargets)
 	}
 
-	var trackOffsets map[uint32]uint64
-	if tdMs > 0 && init != nil {
+	var trackOffsets map[uint32]int64
+	if tdMs != 0 && init != nil {
 		trackOffsets = trackDecodeOffsets(init.Tracks, time.Duration(tdMs)*time.Millisecond)
 	}
 	if len(drop) > 0 {

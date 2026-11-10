@@ -29,6 +29,14 @@ var soapActions = map[string]string{
 // concreteSetDialect is the ONVIF topic-expression dialect for a list joined by "|".
 const concreteSetDialect = "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet"
 
+// onvif-go emits wsu:Created under the truncated OASIS utility URI
+// (.../wss-utility-1.0.xsd). gSOAP cameras treat that as a missing
+// timestamp and answer GetCapabilities with HTTP 400 NotAuthorized.
+const (
+	wsuCreatedNSWrong = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-utility-1.0.xsd"
+	wsuCreatedNS      = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
+)
+
 var (
 	reTopicExpr = regexp.MustCompile(`(?s)<((?:[\w.-]+:)?TopicExpression)\b([^>]*)>(.*?)</((?:[\w.-]+:)?TopicExpression)>`)
 	reTopicPref = regexp.MustCompile(`\b([A-Za-z_][\w.-]*):`)
@@ -53,7 +61,7 @@ func (t soapActionTransport) RoundTrip(req *http.Request) (*http.Response, error
 		if err != nil {
 			return nil, err
 		}
-		body = fixTopicExpression(body)
+		body = fixWSSecurityCreated(fixTopicExpression(body))
 		req.Body = io.NopCloser(bytes.NewReader(body))
 		req.GetBody = func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(body)), nil
@@ -74,6 +82,13 @@ func (t soapActionTransport) RoundTrip(req *http.Request) (*http.Response, error
 		}
 	}
 	return base.RoundTrip(req)
+}
+
+// fixWSSecurityCreated rewrites the truncated wsu:Created namespace that
+// onvif-go serializes. Digests stay valid: they hash the Created text, not
+// the XML namespace URI.
+func fixWSSecurityCreated(body []byte) []byte {
+	return bytes.ReplaceAll(body, []byte(wsuCreatedNSWrong), []byte(wsuCreatedNS))
 }
 
 // fixTopicExpression adds the ConcreteSet dialect and the topic namespace.

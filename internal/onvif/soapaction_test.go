@@ -55,6 +55,44 @@ func TestFixTopicExpressionAddsDialect(t *testing.T) {
 	require.Equal(t, got, string(fixTopicExpression([]byte(got))))
 }
 
+func TestFixWSSecurityCreatedRewritesNamespace(t *testing.T) {
+	body := []byte(`<Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-utility-1.0.xsd">2026-11-04T07:13:56Z</Created>`)
+	got := string(fixWSSecurityCreated(body))
+	require.Contains(t, got, `xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"`)
+	require.NotContains(t, got, wsuCreatedNSWrong)
+	require.Equal(t, got, string(fixWSSecurityCreated([]byte(got))))
+}
+
+func TestSOAPActionTransportFixesCreatedNamespace(t *testing.T) {
+	body := `<?xml version="1.0" encoding="UTF-8"?>
+<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
+  <Header>
+    <Security xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+      <UsernameToken>
+        <Username>admin</Username>
+        <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-utility-1.0.xsd">2026-11-04T07:13:56Z</Created>
+      </UsernameToken>
+    </Security>
+  </Header>
+  <Body><tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></Body>
+</Envelope>`
+	req, err := http.NewRequest(http.MethodPost, "http://camera/onvif/device_service", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
+
+	var sent string
+	tr := soapActionTransport{base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		sent = string(raw)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+	})}
+	resp, err := tr.RoundTrip(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Contains(t, sent, wsuCreatedNS)
+	require.NotContains(t, sent, wsuCreatedNSWrong)
+}
+
 func TestEventsUnsupportedHTTP500(t *testing.T) {
 	body := `<env:Body><env:Fault><env:Code><env:Value>env:Receiver</env:Value>` +
 		`<env:Subcode><env:Value>ter:ActionNotSupported</env:Value>` +

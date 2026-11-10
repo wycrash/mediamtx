@@ -543,6 +543,42 @@ func TestGenerateArchiveM3U8IndexedStartOffsetAndMonotonicPDT(t *testing.T) {
 	require.Contains(t, body, "b.mp4?hls=media&sn=2&td=10000")
 }
 
+func TestGenerateArchiveWindowM3U8IndexedTrimsChunks(t *testing.T) {
+	base := time.Unix(1000, 0).UTC()
+	var chunks []hlsMediaChunk
+	for i := 0; i < 12; i++ {
+		chunks = append(chunks, hlsMediaChunk{
+			Off:       int64(100 + i*100),
+			N:         2,
+			Duration:  5 * time.Second,
+			PTSStart:  time.Duration(i) * 5 * time.Second,
+			PTSEnd:    time.Duration(i+1) * 5 * time.Second,
+			MoofCount: 2,
+		})
+	}
+	segs := []*IndexedSegment{{
+		Rel:   "a.mp4",
+		Start: base,
+		fmp4:  fmp4SegMeta{Duration: time.Minute, MoofCount: 24, Ready: true, Chunks: chunks},
+	}}
+	from := base.Add(22 * time.Second)
+
+	body := GenerateArchiveWindowM3U8Indexed(conf.RecordFormatFMP4, segs, time.Minute, 5*time.Second,
+		0, from, from.Add(10*time.Second))
+
+	require.Equal(t, 3, strings.Count(body, "#EXTINF:"))
+	require.Contains(t, body, "#EXT-X-START:TIME-OFFSET=2.000,PRECISE=YES")
+	require.Equal(t, 1, strings.Count(body, "#EXT-X-MAP:"))
+	require.Contains(t, body, "a.mp4?hls=media&off=500&n=2&sn=8&td=-20000")
+	require.Contains(t, body, "off=700&n=2&sn=12&td=-20000")
+	require.NotContains(t, body, "off=400&")
+	require.NotContains(t, body, "off=800&")
+	require.Contains(t, body, "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:17:00.000+00:00")
+
+	full := GenerateArchiveM3U8Indexed(conf.RecordFormatFMP4, segs, time.Minute, 5*time.Second, 0, from)
+	require.Equal(t, 12, strings.Count(full, "#EXTINF:"))
+}
+
 func TestGenerateArchiveM3U8IndexedFMP4PDTJumpsAcrossHole(t *testing.T) {
 	base := time.Unix(1000, 0).UTC()
 	body := GenerateArchiveM3U8Indexed(conf.RecordFormatFMP4, []*IndexedSegment{

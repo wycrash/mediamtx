@@ -94,6 +94,7 @@ func TestConfFromFile(t *testing.T) {
 			RunOnDemandStartTimeout:    5 * Duration(time.Second),
 			RunOnDemandCloseAfter:      10 * Duration(time.Second),
 			OnvifEvents:                false,
+			OnvifEventTopics:           []string{},
 		}, pa)
 	})
 
@@ -1110,6 +1111,23 @@ func TestConfErrors(t *testing.T) {
 			"invalid 'compatAPIIndexEngine': 'lazy'",
 		},
 		{
+			"onvifEventTopics without onvifAddress",
+			"paths:\n" +
+				"  cam:\n" +
+				"    onvifEventTopics: ['*']\n",
+			"'onvifEventTopics' requires 'onvifAddress'",
+		},
+		{
+			"onvifEventTopics on linked path",
+			"paths:\n" +
+				"  gate:\n" +
+				"    onvifAddress: http://10.0.0.5\n" +
+				"  sub:\n" +
+				"    onvifPath: gate\n" +
+				"    onvifEventTopics: ['tns1:VideoSource/MotionAlarm']\n",
+			"'onvifEventTopics' requires 'onvifAddress'",
+		},
+		{
 			"invalid compatAPIIndexEngineHybridDay",
 			"compatAPI: yes\n" +
 				"compatAPIIndexEngine: hybrid\n" +
@@ -1147,6 +1165,18 @@ func TestConfCompatAPIIndexEngine(t *testing.T) {
 		require.Equal(t, IndexEngineInRAM, cnf.CompatAPIIndexEngine)
 		require.Equal(t, 5, cnf.CompatAPIIndexEngineHybridDay)
 	})
+}
+
+func TestOnvifEventTopicsOnOwner(t *testing.T) {
+	tmpf := createTempFile(t, []byte(
+		"paths:\n"+
+			"  gate:\n"+
+			"    onvifAddress: http://10.0.0.5\n"+
+			"    onvifEventTopics: ['*']\n"))
+
+	conf, _, err := Load(tmpf, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"*"}, conf.Paths["gate"].OnvifEventTopics)
 }
 
 func TestPathTitle(t *testing.T) {

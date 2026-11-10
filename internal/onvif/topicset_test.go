@@ -26,3 +26,18 @@ func TestFlattenTopicSet(t *testing.T) {
 		"tns1:VideoSource/MotionAlarm",
 	}, flattenTopicSet(raw))
 }
+
+func TestFlattenTopicSetKeepsChildPrefixes(t *testing.T) {
+	// Some firmwares repeat tns1: on every TopicSet child; Probe keeps that
+	// wire spelling so onvifEventTopics can match what the device advertised.
+	raw := []byte(`
+<tns1:VideoSource wstop:topic="true" xmlns:tns1="http://www.onvif.org/ver10/topics" xmlns:wstop="http://docs.oasis-open.org/wsn/t-1">
+  <tns1:MotionAlarm wstop:topic="true"/>
+</tns1:VideoSource>
+<tns1:VideoEncoder wstop:topic="true"/>`)
+	require.Equal(t, []string{
+		"tns1:VideoEncoder",
+		"tns1:VideoSource",
+		"tns1:VideoSource/tns1:MotionAlarm",
+	}, flattenTopicSet(raw))
+}

@@ -6,7 +6,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/eventstore"
 )
 
-// DefaultTopics is the camera-side filter used when onvifEventTopics is empty.
+// DefaultTopics is the camera-side filter used when a path's onvifEventTopics is empty.
 var DefaultTopics = []string{
 	"tns1:VideoSource/MotionAlarm",
 	"tns1:RuleEngine/CellMotionDetector/Motion",
@@ -22,6 +22,11 @@ var DefaultTopics = []string{
 
 // ResolveTopics turns the config list into a PullPoint filter.
 // An empty list uses DefaultTopics. "*" subscribes to every topic.
+//
+// A single topic is sent as a camera-side TopicExpression. Two or more are
+// not joined with "|": Dahua (and some others) accept "a|b" but only deliver
+// the first topic. In that case the pull-point is unfiltered, like "*", and
+// TopicAllowed keeps the local allow list.
 func ResolveTopics(configured []string) (filter string, allow []string, all bool) {
 	if len(configured) == 1 && configured[0] == "*" {
 		return "", nil, true
@@ -30,7 +35,10 @@ func ResolveTopics(configured []string) (filter string, allow []string, all bool
 	if len(allow) == 0 {
 		allow = DefaultTopics
 	}
-	return strings.Join(allow, "|"), allow, false
+	if len(allow) == 1 {
+		return allow[0], allow, false
+	}
+	return "", allow, false
 }
 
 // TopicAllowed reports whether a notification survives the local filter.

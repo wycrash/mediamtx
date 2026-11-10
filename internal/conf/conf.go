@@ -364,7 +364,6 @@ type Conf struct {
 	OnvifReconnectPause       Duration `json:"onvifReconnectPause"`       // Pause before subscribing again after an error.
 	OnvifEventQueue           int      `json:"onvifEventQueue"`           // In-memory queue between the pull callback and the journal.
 	OnvifEventSyncEvery       int      `json:"onvifEventSyncEvery"`       // fsync the event journal after this many records.
-	OnvifEventTopics          []string `json:"onvifEventTopics"`          // Topic filter. Empty uses the built-in set. "*" subscribes to every topic.
 
 	// RTSP server
 	RTSP                  bool             `json:"rtsp"`
@@ -540,7 +539,6 @@ func (conf *Conf) setDefaults() {
 	conf.OnvifReconnectPause = 5 * Duration(time.Second)
 	conf.OnvifEventQueue = 256
 	conf.OnvifEventSyncEvery = 32
-	conf.OnvifEventTopics = []string{}
 
 	// RTSP server
 	conf.RTSP = true

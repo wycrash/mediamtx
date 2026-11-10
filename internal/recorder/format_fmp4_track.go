@@ -17,7 +17,8 @@ const (
 
 // start next segment from the oldest next sample, in order to avoid negative basetimes (impossible) in fMP4.
 // keep starting position within a certain distance from the newest next sample to avoid big basetimes.
-func nextSegmentStartingPos(tracks []*formatFMP4Track) (time.Time, time.Duration) {
+// keyframe is the video track whose next sample starts the segment, if any.
+func nextSegmentStartingPos(tracks []*formatFMP4Track, keyframe *formatFMP4Track) (time.Time, time.Duration) {
 	var maxDTS time.Duration
 	for _, track := range tracks {
 		if track.nextSample != nil {
@@ -38,6 +39,17 @@ func nextSegmentStartingPos(tracks []*formatFMP4Track) (time.Time, time.Duration
 				oldestNTP = track.nextSample.ntp
 				oldestDTS = dts
 			}
+		}
+	}
+
+	// Audio and video RTP clocks drift apart on long sessions. Once video
+	// lags by more than maxBasetime, starting from another track would
+	// discard every frame between the keyframe and that start.
+	if keyframe != nil && keyframe.nextSample != nil {
+		dts := timestampToDuration(keyframe.nextSample.dts, int(keyframe.initTrack.TimeScale))
+		if dts < oldestDTS {
+			oldestNTP = keyframe.nextSample.ntp
+			oldestDTS = dts
 		}
 	}
 
@@ -121,12 +133,18 @@ func (t *formatFMP4Track) write(sample *formatFMP4Sample) error {
 	if (!t.f.hasVideo || t.initTrack.Codec.IsVideo()) &&
 		!t.nextSample.IsNonSyncSample &&
 		(nextDTS-t.f.currentSegment.startDTS) >= t.f.ri.segmentDuration {
+		var keyframe *formatFMP4Track
+		if t.initTrack.Codec.IsVideo() {
+			keyframe = t
+		}
+		oldestNTP, oldestDTS := nextSegmentStartingPos(t.f.tracks, keyframe)
+
+		t.f.currentSegment.hasNextStart = true
+		t.f.currentSegment.nextStartDTS = oldestDTS
 		err = t.f.currentSegment.close()
 		if err != nil {
 			return err
 		}
-
-		oldestNTP, oldestDTS := nextSegmentStartingPos(t.f.tracks)
 
 		t.f.currentSegment = &formatFMP4Segment{
 			f:        t.f,

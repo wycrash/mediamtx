@@ -128,6 +128,10 @@ type formatFMP4Segment struct {
 	fi             *os.File
 	curPart        *formatFMP4Part
 	endDTS         time.Duration
+	hasVideo       bool
+	videoEnd       time.Duration
+	hasNextStart   bool
+	nextStartDTS   time.Duration
 	nextPartNumber uint32
 	size           int64
 	parts          []SegmentPart
@@ -148,7 +152,7 @@ func (s *formatFMP4Segment) close() error {
 		s.f.ri.Log(logger.Debug, "closing segment %s", s.path)
 
 		// write overall duration in the header to speed up the playback server
-		duration := s.endDTS - s.startDTS
+		duration := s.mediaDuration()
 		err2 := writeDuration(s.fi, duration)
 		if err == nil {
 			err = err2
@@ -200,7 +204,7 @@ func (s *formatFMP4Segment) closeCurPart() error {
 	if err != nil {
 		return err
 	}
-	dtsStart := part.startDTS - part.segmentStartDTS
+	dtsStart := part.timelineStart() - part.segmentStartDTS
 	if dtsStart < 0 {
 		dtsStart = 0
 	}
@@ -217,6 +221,12 @@ func (s *formatFMP4Segment) closeCurPart() error {
 
 func (s *formatFMP4Segment) write(track *formatFMP4Track, sample *formatFMP4Sample, dts time.Duration) error {
 	endDTS := dts + timestampToDuration(int64(sample.Duration), int(track.initTrack.TimeScale))
+	if track.initTrack.Codec.IsVideo() {
+		s.hasVideo = true
+		if endDTS > s.videoEnd {
+			s.videoEnd = endDTS
+		}
+	}
 	if endDTS > s.endDTS {
 		s.endDTS = endDTS
 	}
@@ -249,4 +259,23 @@ func (s *formatFMP4Segment) write(track *formatFMP4Track, sample *formatFMP4Samp
 	}
 
 	return s.curPart.write(track, sample, dts)
+}
+
+// mediaDuration is how long the segment is on the playlist clock.
+// When the next segment is known, this is the distance between the two
+// starts: the last frames overlap the next segment's first samples of
+// another track, and counting the overlap makes the archive timeline run
+// ahead of the picture. Otherwise video wins, so an LPCM track whose sample
+// durations run past the frames does not stretch mvhd or the archive EXTINF.
+func (s *formatFMP4Segment) mediaDuration() time.Duration {
+	if s.hasNextStart && s.nextStartDTS > s.startDTS {
+		return s.nextStartDTS - s.startDTS
+	}
+	if s.hasVideo && s.videoEnd > s.startDTS {
+		return s.videoEnd - s.startDTS
+	}
+	if s.endDTS > s.startDTS {
+		return s.endDTS - s.startDTS
+	}
+	return 0
 }

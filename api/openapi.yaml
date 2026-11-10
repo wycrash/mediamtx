@@ -169,7 +169,7 @@ components:
           description: True when the camera exposes an event service.
         Topics:
           type: array
-          description: Concrete event topics reported by GetEventProperties. Each entry is a path that can be used in onvifEventTopics.
+          description: Concrete event topics reported by GetEventProperties. Each entry can be set in the path onvifEventTopics.
           items:
             type: string
         Profiles:
@@ -814,11 +814,6 @@ components:
           type: integer
           format: int64
           description: fsync the event journal after this many records.
-        onvifEventTopics:
-          type: array
-          description: Topic filter. Empty uses the built-in set. "*" subscribes to every topic.
-          items:
-            type: string
         onvifMessageLimit:
           type: integer
           format: int64
@@ -1471,6 +1466,11 @@ components:
         onvifAddress:
           type: string
           description: Device service URL, for example http://192.168.1.100:8000. This path owns the subscription and the event journal.
+        onvifEventTopics:
+          type: array
+          description: Topic filter for this camera. Empty uses the built-in set. "*" subscribes to every topic. Requires onvifAddress.
+          items:
+            type: string
         onvifEvents:
           type: boolean
           description: Subscribe to events. Ignored when onvifAddress is empty.

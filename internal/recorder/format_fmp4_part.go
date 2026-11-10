@@ -47,6 +47,9 @@ type formatFMP4Part struct {
 	partTracks map[*formatFMP4Track]*fmp4.PartTrack
 	size       uint64
 	endDTS     time.Duration
+	hasVideo   bool
+	videoStart time.Duration
+	videoEnd   time.Duration
 	hasIDR     bool
 }
 
@@ -81,6 +84,15 @@ func (p *formatFMP4Part) write(track *formatFMP4Track, sample *formatFMP4Sample,
 	partTrack.Samples = append(partTrack.Samples, sample.Sample)
 
 	endDTS := dts + timestampToDuration(int64(sample.Duration), int(track.initTrack.TimeScale))
+	if track.initTrack.Codec.IsVideo() {
+		if !p.hasVideo || dts < p.videoStart {
+			p.videoStart = dts
+		}
+		if !p.hasVideo || endDTS > p.videoEnd {
+			p.videoEnd = endDTS
+		}
+		p.hasVideo = true
+	}
 	if endDTS > p.endDTS {
 		p.endDTS = endDTS
 	}
@@ -88,6 +100,26 @@ func (p *formatFMP4Part) write(track *formatFMP4Track, sample *formatFMP4Sample,
 	return nil
 }
 
+// duration is the span used to cut parts and to build the HLS timeline.
+// Video wins so an LPCM tail cannot overlap the next part and stretch EXTINF.
 func (p *formatFMP4Part) duration() time.Duration {
-	return p.endDTS - p.startDTS
+	if p.hasVideo {
+		if p.videoEnd > p.videoStart {
+			return p.videoEnd - p.videoStart
+		}
+		return 0
+	}
+	if p.endDTS > p.startDTS {
+		return p.endDTS - p.startDTS
+	}
+	return 0
+}
+
+// timelineStart is the playlist DTS of this part: the first video sample
+// when the part has video, otherwise the first sample of any track.
+func (p *formatFMP4Part) timelineStart() time.Duration {
+	if p.hasVideo {
+		return p.videoStart
+	}
+	return p.startDTS
 }

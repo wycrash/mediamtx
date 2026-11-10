@@ -169,7 +169,7 @@ components:
           description: True when the camera exposes an event service.
         Topics:
           type: array
-          description: Concrete event topics reported by GetEventProperties. Each entry is a path that can be used in onvifEventTopics.
+          description: Concrete event topics reported by GetEventProperties. Each entry can be set in the path onvifEventTopics.
           items:
             type: string
         Profiles:

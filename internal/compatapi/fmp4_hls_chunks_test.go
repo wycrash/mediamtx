@@ -78,6 +78,75 @@ func TestShouldSliceFMP4(t *testing.T) {
 	require.True(t, shouldSliceFMP4(20*time.Second, 5*time.Second))
 }
 
+func TestArchiveWindowSlicesShortEdgeFiles(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.mp4")
+	b := filepath.Join(dir, "b.mp4")
+	c := filepath.Join(dir, "c.mp4")
+	for _, p := range []string{a, b, c} {
+		writeFMP4Parts(t, p, 10, 2)
+	}
+	base := time.Unix(1000, 0).UTC()
+	var segs []*IndexedSegment
+	for i, p := range []string{a, b, c} {
+		segs = append(segs, &IndexedSegment{
+			Rel:   p,
+			Start: base.Add(time.Duration(i) * 10 * time.Second),
+			fmp4:  fmp4SegMeta{Duration: 10 * time.Second, MoofCount: 10, Ready: true},
+		})
+	}
+	from := base.Add(7 * time.Second)
+
+	body := GenerateArchiveWindowM3U8Indexed(conf.RecordFormatFMP4, segs, 10*time.Second, 2*time.Second,
+		0, from, from.Add(20*time.Second))
+
+	require.Contains(t, body, "#EXT-X-START:TIME-OFFSET=1.000,PRECISE=YES")
+	require.Contains(t, body, "a.mp4?hls=media&off=")
+	require.Contains(t, body, "b.mp4?hls=media&sn=")
+	require.Contains(t, body, "c.mp4?hls=media&off=")
+	require.Equal(t, 2+1+4, strings.Count(body, "#EXTINF:"))
+
+	full := GenerateArchiveM3U8Indexed(conf.RecordFormatFMP4, segs, 10*time.Second, 2*time.Second, 0, from)
+	require.NotContains(t, full, "off=")
+}
+
+func TestArchiveWindowMidFileChunkStartsAtZero(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.mp4")
+	writeFMP4Parts(t, a, 60, 2)
+	base := time.Unix(1000, 0).UTC()
+	segs := []*IndexedSegment{{
+		Rel:   a,
+		Start: base,
+		fmp4:  fmp4SegMeta{Duration: time.Minute, MoofCount: 60, Ready: true},
+	}}
+	from := base.Add(38 * time.Second)
+
+	body := GenerateArchiveWindowM3U8Indexed(conf.RecordFormatFMP4, segs, time.Minute, 2*time.Second,
+		0, from, from.Add(10*time.Second))
+
+	var uri string
+	for _, line := range strings.Split(body, "\n") {
+		if strings.Contains(line, "hls=media") {
+			uri = line
+			break
+		}
+	}
+	require.Contains(t, uri, "td=-38000")
+
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/cam1/"+uri, nil)
+	require.NoError(t, serveFMP4ArchivePart(c, a, nil, "cam1"))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var got fmp4.Parts
+	require.NoError(t, got.Unmarshal(w.Body.Bytes()))
+	require.NotEmpty(t, got)
+	require.Equal(t, uint64(0), got[0].Tracks[0].BaseTime)
+}
+
 func TestGroupHLSChunksIDRAligned(t *testing.T) {
 	parts := make([]fmp4MediaPart, 20)
 	for i := range parts {
@@ -229,7 +298,7 @@ func TestGenerateArchiveM3U8FMP4TdFollowsLastPTS(t *testing.T) {
 
 	body := GenerateArchiveM3U8(conf.RecordFormatFMP4, []*recordstore.Segment{
 		{Fpath: a, Start: base},
-		{Fpath: b, Start: base.Add(20 * time.Second)},
+		{Fpath: b, Start: base.Add(20080 * time.Millisecond)},
 	}, time.Hour, 5*time.Second, 0)
 
 	require.NotContains(t, body, "#EXT-X-DISCONTINUITY")
@@ -243,6 +312,52 @@ func TestGenerateArchiveM3U8FMP4TdFollowsLastPTS(t *testing.T) {
 	require.NoError(t, parts.Unmarshal(mediaW.Body.Bytes()))
 	require.NotEmpty(t, parts)
 	require.Equal(t, uint64(20080), parts[0].Tracks[0].BaseTime)
+}
+
+func TestGenerateArchiveM3U8FMP4TdStopsAtNextFileStart(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.mp4")
+	b := filepath.Join(dir, "b.mp4")
+	// Frames start 80ms into each file, after the first sample of another
+	// track, so a's last frame runs 80ms past b's start.
+	writeFMP4PartsAt(t, a, 20, 2, 80)
+	writeFMP4PartsAt(t, b, 20, 2, 80)
+	base := time.Unix(1000, 0).UTC()
+
+	body := GenerateArchiveM3U8(conf.RecordFormatFMP4, []*recordstore.Segment{
+		{Fpath: a, Start: base},
+		{Fpath: b, Start: base.Add(20 * time.Second)},
+	}, time.Hour, 5*time.Second, 0)
+
+	require.Contains(t, body, "b.mp4?hls=media&off=")
+	require.Contains(t, body, "&td=20000")
+	require.NotContains(t, body, "td=20080")
+}
+
+func TestTrimFileOverlaps(t *testing.T) {
+	base := time.Unix(1000, 0).UTC()
+	infos := []fmp4PlaylistSeg{
+		{name: "a.mp4", start: base, duration: 5053 * time.Millisecond},
+		{name: "b.mp4", start: base.Add(4993 * time.Millisecond), duration: 5060 * time.Millisecond},
+		{name: "c.mp4", start: base.Add(9986 * time.Millisecond), duration: 5 * time.Second},
+		// a clock jump is far larger than an audio/video phase
+		{name: "d.mp4", start: base.Add(5 * time.Second), duration: 5 * time.Second},
+	}
+	trimFileOverlaps(infos)
+	require.Equal(t, 4993*time.Millisecond, infos[0].duration)
+	require.Equal(t, 4993*time.Millisecond, infos[1].duration)
+	require.Equal(t, 5*time.Second, infos[2].duration)
+	require.Equal(t, 5*time.Second, infos[3].duration)
+
+	chunks := []fmp4PlaylistSeg{
+		{name: "a.mp4", start: base, duration: 30 * time.Second, n: 30, ptsEnd: 30080 * time.Millisecond},
+		{name: "a.mp4", start: base.Add(30 * time.Second), duration: 30 * time.Second, n: 30, ptsEnd: 60080 * time.Millisecond},
+		{name: "b.mp4", start: base.Add(time.Minute), duration: 30 * time.Second, n: 30},
+	}
+	trimFileOverlaps(chunks)
+	require.Equal(t, 30080*time.Millisecond, chunks[0].ptsEnd)
+	require.Equal(t, time.Minute, chunks[1].ptsEnd)
+	require.Equal(t, 30*time.Second, chunks[1].duration)
 }
 
 func TestFitPartDurationsKeepsSamplesInsideFile(t *testing.T) {

@@ -167,8 +167,24 @@ func GenerateArchiveM3U8Indexed(
 	timeOffsetMinutes int,
 	windowStart time.Time,
 ) string {
+	return GenerateArchiveWindowM3U8Indexed(format, segs, segmentDuration, chunkDuration,
+		timeOffsetMinutes, windowStart, time.Time{})
+}
+
+// GenerateArchiveWindowM3U8Indexed is GenerateArchiveM3U8Indexed that also drops
+// fMP4 HLS chunks outside [windowStart, windowEnd), so a short archive window
+// does not expose the whole recording file. A zero windowEnd keeps every chunk.
+func GenerateArchiveWindowM3U8Indexed(
+	format conf.RecordFormat,
+	segs []*IndexedSegment,
+	segmentDuration time.Duration,
+	chunkDuration time.Duration,
+	timeOffsetMinutes int,
+	windowStart time.Time,
+	windowEnd time.Time,
+) string {
 	if format == conf.RecordFormatFMP4 {
-		return generateM3U8FMP4Indexed(segs, segmentDuration, chunkDuration, timeOffsetMinutes, windowStart)
+		return generateM3U8FMP4Indexed(segs, segmentDuration, chunkDuration, timeOffsetMinutes, windowStart, windowEnd)
 	}
 	return generateM3U8MPEGTSIndexed(segs, segmentDuration, timeOffsetMinutes, windowStart)
 }
@@ -337,6 +353,7 @@ type fmp4PlaylistSeg struct {
 	fpath     string
 	start     time.Time
 	duration  time.Duration
+	ptsStart  time.Duration // first sample DTS in the file; set only on sliced HLS chunks
 	ptsEnd    time.Duration // last sample PTS+dur; set only on sliced HLS chunks
 	fileLimit time.Duration // recording length; sample durations above this are ignored
 	moofCount uint32
@@ -384,7 +401,7 @@ func generateM3U8FMP4(
 		})
 	}
 	infos = expandFMP4PlaylistSegs(infos, chunkDuration)
-	return writeM3U8FMP4(infos, segmentDuration, timeOffsetMinutes, time.Time{})
+	return writeM3U8FMP4(infos, segmentDuration, timeOffsetMinutes, time.Time{}, time.Time{})
 }
 
 func generateM3U8FMP4Indexed(
@@ -393,6 +410,7 @@ func generateM3U8FMP4Indexed(
 	chunkDuration time.Duration,
 	timeOffsetMinutes int,
 	windowStart time.Time,
+	windowEnd time.Time,
 ) string {
 	infos := make([]fmp4PlaylistSeg, 0, len(segs))
 	now := time.Now()
@@ -420,8 +438,8 @@ func generateM3U8FMP4Indexed(
 			noScan:    true,
 		})
 	}
-	infos = expandFMP4PlaylistSegs(infos, chunkDuration)
-	return writeM3U8FMP4(infos, segmentDuration, timeOffsetMinutes, windowStart)
+	infos = expandFMP4WindowSegs(infos, chunkDuration, windowStart, windowEnd)
+	return writeM3U8FMP4(infos, segmentDuration, timeOffsetMinutes, windowStart, windowEnd)
 }
 
 func generateM3U8FMP4Timeshift(
@@ -470,10 +488,44 @@ func expandFMP4PlaylistSegs(infos []fmp4PlaylistSeg, chunkDuration time.Duration
 	return out
 }
 
+// expandFMP4WindowSegs is expandFMP4PlaylistSegs that also slices a file when
+// an edge of [windowStart, windowEnd) falls inside it, even if it is too short
+// for shouldSliceFMP4 or its chunks are not indexed yet, so a short window
+// starts and ends within one chunk. Only edge files may be read from disk.
+func expandFMP4WindowSegs(
+	infos []fmp4PlaylistSeg,
+	chunkDuration time.Duration,
+	windowStart time.Time,
+	windowEnd time.Time,
+) []fmp4PlaylistSeg {
+	if chunkDuration <= 0 || windowStart.IsZero() || windowEnd.IsZero() || len(infos) == 0 {
+		return expandFMP4PlaylistSegs(infos, chunkDuration)
+	}
+	out := make([]fmp4PlaylistSeg, 0, len(infos))
+	for _, info := range infos {
+		if info.duration > chunkDuration &&
+			(containsInstant(info, windowStart) || containsInstant(info, windowEnd)) {
+			info.noScan = false
+			out = append(out, sliceFMP4PlaylistSeg(info, chunkDuration)...)
+			continue
+		}
+		out = append(out, expandFMP4PlaylistSeg(info, chunkDuration)...)
+	}
+	return out
+}
+
+func containsInstant(info fmp4PlaylistSeg, t time.Time) bool {
+	return t.After(info.start) && t.Before(info.start.Add(info.duration))
+}
+
 func expandFMP4PlaylistSeg(info fmp4PlaylistSeg, chunkDuration time.Duration) []fmp4PlaylistSeg {
 	if !shouldSliceFMP4(info.duration, chunkDuration) {
 		return []fmp4PlaylistSeg{info}
 	}
+	return sliceFMP4PlaylistSeg(info, chunkDuration)
+}
+
+func sliceFMP4PlaylistSeg(info fmp4PlaylistSeg, chunkDuration time.Duration) []fmp4PlaylistSeg {
 	if len(info.chunks) > 1 && chunksExceedFile(info.chunks, info.fileLimit) {
 		if info.fpath != "" {
 			if _, err := os.Stat(info.fpath); err == nil {
@@ -517,6 +569,7 @@ func playlistSegsFromChunks(info fmp4PlaylistSeg) []fmp4PlaylistSeg {
 		item.chunks = nil
 		item.start = info.start.Add(elapsed)
 		item.duration = dur
+		item.ptsStart = ch.PTSStart
 		item.ptsEnd = ch.PTSEnd
 		item.moofCount = ch.MoofCount
 		item.off = ch.Off
@@ -609,7 +662,66 @@ func writePlaylistStart(b *strings.Builder, firstStart, windowStart time.Time) {
 	if off < 0.05 {
 		return
 	}
-	fmt.Fprintf(b, "#EXT-X-START:TIME-OFFSET=%.3f\n", off)
+	fmt.Fprintf(b, "#EXT-X-START:TIME-OFFSET=%.3f,PRECISE=YES\n", off)
+}
+
+// fmp4WindowRange returns the items [first, last) that overlap
+// [windowStart, windowEnd). Without a window, or when nothing overlaps,
+// every item is kept.
+func fmp4WindowRange(infos []fmp4PlaylistSeg, windowStart, windowEnd time.Time) (int, int) {
+	if windowStart.IsZero() || windowEnd.IsZero() || !windowEnd.After(windowStart) {
+		return 0, len(infos)
+	}
+	first, last := -1, -1
+	for i, info := range infos {
+		if !info.start.Add(info.duration).After(windowStart) {
+			continue
+		}
+		if !info.start.Before(windowEnd) {
+			break
+		}
+		if first < 0 {
+			first = i
+		}
+		last = i + 1
+	}
+	if first < 0 {
+		return 0, len(infos)
+	}
+	return first, last
+}
+
+// maxFileOverlap bounds how much of a file's tail may be cut because the
+// next file starts earlier: at most this, and at most 1/20 of the file.
+// A larger overlap is a clock jump, not a tail.
+const maxFileOverlap = 2 * time.Second
+
+// trimFileOverlaps shortens the last item of each file so it ends where the
+// next file starts. The recorder measured files up to the last video frame
+// while the next file starts at the first sample of any track, so every
+// boundary used to add the audio/video phase to the timeline.
+func trimFileOverlaps(infos []fmp4PlaylistSeg) {
+	var fileStart time.Time
+	for i := range infos {
+		if i == 0 || infos[i].name != infos[i-1].name {
+			fileStart = infos[i].start
+		}
+		if i+1 >= len(infos) || infos[i+1].name == infos[i].name {
+			continue
+		}
+		next := infos[i+1].start
+		if next.Before(fileStart) {
+			continue
+		}
+		end := infos[i].start.Add(infos[i].duration)
+		tol := min(maxFileOverlap, end.Sub(fileStart)/20)
+		if over := end.Sub(next); over > 0 && over <= tol && over < infos[i].duration {
+			infos[i].duration -= over
+		}
+		if limit := next.Sub(fileStart); infos[i].ptsEnd > limit && infos[i].ptsEnd-limit <= tol {
+			infos[i].ptsEnd = limit
+		}
+	}
 }
 
 func writeM3U8FMP4(
@@ -617,9 +729,12 @@ func writeM3U8FMP4(
 	segmentDuration time.Duration,
 	timeOffsetMinutes int,
 	windowStart time.Time,
+	windowEnd time.Time,
 ) string {
+	trimFileOverlaps(infos)
+	first, last := fmp4WindowRange(infos, windowStart, windowEnd)
 	maxDur := time.Duration(0)
-	for i := range infos {
+	for i := first; i < last; i++ {
 		if infos[i].duration > maxDur {
 			maxDur = infos[i].duration
 		}
@@ -649,7 +764,7 @@ func writeM3U8FMP4(
 		return b.String()
 	}
 
-	writePlaylistStart(&b, infos[0].start, windowStart)
+	writePlaylistStart(&b, infos[first].start, windowStart)
 
 	softGap := playlistGapThreshold(segmentDuration)
 	gapThreshold := softGap
@@ -664,12 +779,16 @@ func writeM3U8FMP4(
 		seq        uint32
 		tdMs       int64
 		fileTdMs   int64
+		shiftMs    int64
+		fileStart  time.Time
 		elapsed    time.Duration
 	)
 	origin := infos[0].start
 
-	for i, info := range infos {
-		needMap := i == 0
+	// Items before the window are walked but not written, so sn/td of the
+	// first written chunk still match its position in the file.
+	for i, info := range infos[:last] {
+		needMap := i == first
 		discontinuity := false
 
 		if i > 0 {
@@ -688,24 +807,35 @@ func writeM3U8FMP4(
 
 		if i == 0 || discontinuity || info.name != prevName {
 			fileTdMs = tdMs
+			fileStart = info.start
 			if i > 0 && !discontinuity && info.name != prevName {
 				needMap = false
 			}
 		}
-
 		if discontinuity {
-			b.WriteString("#EXT-X-DISCONTINUITY\n")
-		}
-		if needMap {
-			fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"%s?hls=init\"\n", info.name)
+			shiftMs = 0
 		}
 
 		var pdt time.Time
 		pdt, origin, elapsed = alignPlaylistPDT(origin, elapsed, info.start)
-		fmt.Fprintf(&b, "#EXTINF:%.3f,\n", info.duration.Seconds())
-		fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", formatProgramDateTime(pdt, timeOffsetMinutes))
-		b.WriteString(fmp4MediaURI(info, seq, fileTdMs))
-		b.WriteByte('\n')
+
+		if i >= first {
+			if i == first && first > 0 {
+				// A window cut mid-file would start the media timeline at the
+				// chunk's DTS; players expect it near zero after EXT-X-MAP.
+				shiftMs = fileTdMs + durationToTdMs(chunkFileOffset(info, fileStart))
+			}
+			if discontinuity && i > first {
+				b.WriteString("#EXT-X-DISCONTINUITY\n")
+			}
+			if needMap || i == first {
+				fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"%s?hls=init\"\n", info.name)
+			}
+			fmt.Fprintf(&b, "#EXTINF:%.3f,\n", info.duration.Seconds())
+			fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", formatProgramDateTime(pdt, timeOffsetMinutes))
+			b.WriteString(fmp4MediaURI(info, seq, fileTdMs-shiftMs))
+			b.WriteByte('\n')
+		}
 
 		seq += info.moofCount
 		tdMs = nextFileTdMs(fileTdMs, tdMs, info)
@@ -725,6 +855,7 @@ func writeM3U8FMP4Timeshift(
 	seqStep time.Duration,
 	timeOffsetMinutes int,
 ) string {
+	trimFileOverlaps(infos)
 	maxDur := time.Duration(0)
 	for i := range infos {
 		if infos[i].duration > maxDur {
@@ -817,6 +948,20 @@ func writeM3U8FMP4Timeshift(
 		prevName = info.name
 	}
 	return b.String()
+}
+
+// chunkFileOffset is the decode time of a chunk inside its file.
+func chunkFileOffset(info fmp4PlaylistSeg, fileStart time.Time) time.Duration {
+	if info.n == 0 {
+		return 0
+	}
+	if info.ptsStart > 0 {
+		return info.ptsStart
+	}
+	if d := info.start.Sub(fileStart); d > 0 {
+		return d
+	}
+	return 0
 }
 
 // nextFileTdMs is the offset of the next playlist item.

@@ -161,11 +161,20 @@ func fmp4DurationFromMoof(moof []byte, tracks []*fmp4.InitTrack) time.Duration {
 		}
 	}
 
+	videoIDs := make(map[uint32]struct{})
+	for _, tr := range tracks {
+		if tr != nil && tr.Codec != nil && tr.Codec.IsVideo() {
+			videoIDs[uint32(tr.ID)] = struct{}{}
+		}
+	}
+
 	var (
-		trackID    uint32
-		base       uint64
-		defDur     uint32
-		maxElapsed time.Duration
+		trackID      uint32
+		base         uint64
+		defDur       uint32
+		maxElapsed   time.Duration
+		videoElapsed time.Duration
+		haveVideo    bool
 	)
 	_, err := amp4.ReadBoxStructure(bytes.NewReader(moof), func(h *amp4.ReadHandle) (any, error) {
 		switch h.BoxInfo.Type.String() {
@@ -206,6 +215,10 @@ func fmp4DurationFromMoof(moof []byte, tracks []*fmp4.InitTrack) time.Duration {
 			}
 			if ts := tsByID[trackID]; ts != 0 {
 				elapsed := time.Duration(base+sum) * time.Second / time.Duration(ts)
+				if _, isVideo := videoIDs[trackID]; isVideo && (!haveVideo || elapsed > videoElapsed) {
+					haveVideo = true
+					videoElapsed = elapsed
+				}
 				if elapsed > maxElapsed {
 					maxElapsed = elapsed
 				}
@@ -216,26 +229,42 @@ func fmp4DurationFromMoof(moof []byte, tracks []*fmp4.InitTrack) time.Duration {
 	if err != nil {
 		return 0
 	}
+	if haveVideo {
+		return videoElapsed
+	}
 	return maxElapsed
 }
 
-func trackDecodeOffsets(tracks []*fmp4.InitTrack, offset time.Duration) map[uint32]uint64 {
-	out := make(map[uint32]uint64, len(tracks))
-	if offset <= 0 {
+// trackDecodeOffsets converts a timeline offset to per-track ticks. A negative
+// offset moves a chunk cut from the middle of a file back towards zero.
+func trackDecodeOffsets(tracks []*fmp4.InitTrack, offset time.Duration) map[uint32]int64 {
+	out := make(map[uint32]int64, len(tracks))
+	if offset == 0 {
 		return out
 	}
 	for _, tr := range tracks {
 		if tr == nil || tr.TimeScale == 0 {
 			continue
 		}
-		out[uint32(tr.ID)] = uint64(offset) * uint64(tr.TimeScale) / uint64(time.Second)
+		out[uint32(tr.ID)] = int64(offset) * int64(tr.TimeScale) / int64(time.Second)
 	}
 	return out
 }
 
+// shiftDecodeTime applies a signed offset and clamps at zero: tfdt is unsigned.
+func shiftDecodeTime(base uint64, off int64) uint64 {
+	if off >= 0 {
+		return base + uint64(off)
+	}
+	if uint64(-off) >= base {
+		return 0
+	}
+	return base - uint64(-off)
+}
+
 // patchFMP4MediaTimeline rewrites mfhd.sequence_number and tfdt base times in place
 // so adjacent archive segments form one continuous fMP4 timeline (needed for VLC seek).
-func patchFMP4MediaTimeline(media []byte, startSeq uint32, trackOffsets map[uint32]uint64) error {
+func patchFMP4MediaTimeline(media []byte, startSeq uint32, trackOffsets map[uint32]int64) error {
 	seq := startSeq
 	i := 0
 	for i+8 <= len(media) {
@@ -257,7 +286,7 @@ func patchFMP4MediaTimeline(media []byte, startSeq uint32, trackOffsets map[uint
 	return nil
 }
 
-func patchMoof(moof []byte, seq uint32, trackOffsets map[uint32]uint64) error {
+func patchMoof(moof []byte, seq uint32, trackOffsets map[uint32]int64) error {
 	i := 0
 	for i+8 <= len(moof) {
 		size := int(binary.BigEndian.Uint32(moof[i : i+4]))
@@ -281,7 +310,7 @@ func patchMoof(moof []byte, seq uint32, trackOffsets map[uint32]uint64) error {
 	return nil
 }
 
-func patchTraf(traf []byte, trackOffsets map[uint32]uint64) error {
+func patchTraf(traf []byte, trackOffsets map[uint32]int64) error {
 	if len(trackOffsets) == 0 {
 		return nil
 	}
@@ -314,10 +343,10 @@ func patchTraf(traf []byte, trackOffsets map[uint32]uint64) error {
 					return fmt.Errorf("tfdt v1 too short")
 				}
 				old := binary.BigEndian.Uint64(traf[i+12 : i+20])
-				binary.BigEndian.PutUint64(traf[i+12:i+20], old+off)
+				binary.BigEndian.PutUint64(traf[i+12:i+20], shiftDecodeTime(old, off))
 			} else {
 				old := binary.BigEndian.Uint32(traf[i+12 : i+16])
-				binary.BigEndian.PutUint32(traf[i+12:i+16], old+uint32(off))
+				binary.BigEndian.PutUint32(traf[i+12:i+16], uint32(shiftDecodeTime(uint64(old), off)))
 			}
 		}
 		i += size
