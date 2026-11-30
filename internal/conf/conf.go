@@ -197,6 +197,14 @@ func deepClone(rv reflect.Value) reflect.Value {
 		newPtr.Elem().Set(deepClone(rv.Elem()))
 		return newPtr
 
+	case reflect.Interface:
+		if rv.IsNil() {
+			return reflect.Zero(rv.Type())
+		}
+		newInterface := reflect.New(rv.Type()).Elem()
+		newInterface.Set(deepClone(rv.Elem()))
+		return newInterface
+
 	case reflect.Struct:
 		newStruct := reflect.New(rv.Type()).Elem()
 		for i := range rv.NumField() {

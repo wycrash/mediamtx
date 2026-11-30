@@ -1885,11 +1885,17 @@ func TestDefaultConfFile(t *testing.T) {
 }
 
 func TestClone(t *testing.T) {
-	conf1, _, err := conf.Load("", nil, nil)
+	conf1, _, err := conf.Load(createTempFile(t, []byte("paths:\n  test:\n    source: rtsp://original\n")), nil, nil)
 	require.NoError(t, err)
 
 	conf2 := conf1.Clone()
 	require.Equal(t, conf1, conf2)
+
+	var patch conf.OptionalPath
+	require.NoError(t, json.Unmarshal([]byte(`{"source":"rtsp://changed"}`), &patch))
+	require.NoError(t, conf2.PatchPath("test", &patch))
+	require.Equal(t, "rtsp://original", conf1.Paths["test"].Source)
+	require.Equal(t, "rtsp://changed", conf2.Paths["test"].Source)
 }
 
 func TestConfJSONRuntime(t *testing.T) {

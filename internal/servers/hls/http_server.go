@@ -299,14 +299,8 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 		}
 
 		if sx == nil {
-			// Session expired or muxer restarted. Re-authenticate with the
-			// token still present on media playlist / segment URLs (VLC does
-			// not go back to index.m3u8 to mint a new session).
-			sx = s.parent.createNonCDNSession(dir, ctx)
-			if sx == nil {
-				s.writeErrorNoLog(ctx, http.StatusInternalServerError, fmt.Errorf("server is closing"))
-				return
-			}
+			s.writeErrorNoLog(ctx, http.StatusUnauthorized, fmt.Errorf("session not found"))
+			return
 		}
 	}
 

@@ -493,89 +493,68 @@ outer:
 				err = p.applyConf(newConf)
 				if err != nil {
 					p.Log(logger.Error, "%s", err)
-					break outer
 				}
 			}
 
 		case req := <-p.chAPIConfigPathDefaultsPatch:
 			newConf, err := p.doAPIConfigPathDefaultsPatch(req.conf)
 
-			var fatalErr error
 			if err == nil {
-				fatalErr = p.applyConf(newConf)
-				err = fatalErr
+				err = p.applyConf(newConf)
+				if err != nil {
+					p.Log(logger.Error, "%s", err)
+				}
 			}
 
 			req.res <- err
-
-			if fatalErr != nil {
-				p.Log(logger.Error, "%s", fatalErr)
-				break outer
-			}
 
 		case req := <-p.chAPIConfigPathAdd:
 			newConf, err := p.doAPIConfigPathAdd(req.name, req.conf)
 
-			var fatalErr error
 			if err == nil {
-				fatalErr = p.applyConf(newConf)
-				err = fatalErr
+				err = p.applyConf(newConf)
+				if err != nil {
+					p.Log(logger.Error, "%s", err)
+				}
 			}
 
 			req.res <- err
-
-			if fatalErr != nil {
-				p.Log(logger.Error, "%s", fatalErr)
-				break outer
-			}
 
 		case req := <-p.chAPIConfigPathPatch:
 			newConf, err := p.doAPIConfigPathPatch(req.name, req.conf)
 
-			var fatalErr error
 			if err == nil {
-				fatalErr = p.applyConf(newConf)
-				err = fatalErr
+				err = p.applyConf(newConf)
+				if err != nil {
+					p.Log(logger.Error, "%s", err)
+				}
 			}
 
 			req.res <- err
-
-			if fatalErr != nil {
-				p.Log(logger.Error, "%s", fatalErr)
-				break outer
-			}
 
 		case req := <-p.chAPIConfigPathReplace:
 			newConf, err := p.doAPIConfigPathReplace(req.name, req.conf)
 
-			var fatalErr error
 			if err == nil {
-				fatalErr = p.applyConf(newConf)
-				err = fatalErr
+				err = p.applyConf(newConf)
+				if err != nil {
+					p.Log(logger.Error, "%s", err)
+				}
 			}
 
 			req.res <- err
-
-			if fatalErr != nil {
-				p.Log(logger.Error, "%s", fatalErr)
-				break outer
-			}
 
 		case req := <-p.chAPIConfigPathDelete:
 			newConf, err := p.doAPIConfigPathDelete(req.name)
 
-			var fatalErr error
 			if err == nil {
-				fatalErr = p.applyConf(newConf)
-				err = fatalErr
+				err = p.applyConf(newConf)
+				if err != nil {
+					p.Log(logger.Error, "%s", err)
+				}
 			}
 
 			req.res <- err
-
-			if fatalErr != nil {
-				p.Log(logger.Error, "%s", fatalErr)
-				break outer
-			}
 
 		case req := <-p.chAPIConfigInternalUserAdd:
 			newConf, newIDs, id, err := p.doAPIConfigInternalUserAdd(req)
@@ -1749,24 +1728,38 @@ func (p *Core) applyInternalUsers(newConf *conf.Conf, newIDs []uuid.UUID) {
 }
 
 func (p *Core) applyConf(newConf *conf.Conf) error {
-	newIDs := p.internalUserIDs
-	if !reflect.DeepEqual(p.conf.AuthInternalUsers, newConf.AuthInternalUsers) {
-		newIDs = matchInternalUserIDs(p.conf.AuthInternalUsers, p.internalUserIDs, newConf.AuthInternalUsers)
+	oldConf := p.conf
+	oldIDs := p.internalUserIDs
+	newIDs := oldIDs
+	if !reflect.DeepEqual(oldConf.AuthInternalUsers, newConf.AuthInternalUsers) {
+		newIDs = matchInternalUserIDs(oldConf.AuthInternalUsers, oldIDs, newConf.AuthInternalUsers)
 	}
 
 	err := p.closeResources(newConf)
-	if err != nil {
-		return err
+	if err == nil {
+		p.confMutex.Lock()
+		p.conf = newConf
+		p.internalUserIDs = newIDs
+		p.confMutex.Unlock()
+
+		err = p.createResources(false)
 	}
-
-	p.confMutex.Lock()
-	p.conf = newConf
-	p.internalUserIDs = newIDs
-	p.confMutex.Unlock()
-
-	err = p.createResources(false)
 	if err != nil {
-		return err
+		applyErr := err
+		rollbackErr := p.closeResources(oldConf)
+
+		p.confMutex.Lock()
+		p.conf = oldConf
+		p.internalUserIDs = oldIDs
+		p.confMutex.Unlock()
+
+		if rollbackErr == nil {
+			rollbackErr = p.createResources(false)
+		}
+		if rollbackErr != nil {
+			return fmt.Errorf("%w (rollback failed: %v)", applyErr, rollbackErr)
+		}
+		return applyErr
 	}
 
 	p.persistConf(newConf)

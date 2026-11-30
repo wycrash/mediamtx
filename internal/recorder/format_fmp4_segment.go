@@ -130,6 +130,7 @@ type formatFMP4Segment struct {
 	videoEnd       time.Duration
 	hasNextStart   bool
 	nextStartDTS   time.Duration
+	nextStartNTP   time.Time
 	nextPartNumber uint32
 	size           int64
 	parts          []SegmentPart
@@ -260,14 +261,19 @@ func (s *formatFMP4Segment) write(track *formatFMP4Track, sample *formatFMP4Samp
 }
 
 // mediaDuration is how long the segment is on the playlist clock.
-// When the next segment is known, this is the distance between the two
-// starts: the last frames overlap the next segment's first samples of
-// another track, and counting the overlap makes the archive timeline run
-// ahead of the picture. Otherwise video wins, so an LPCM track whose sample
-// durations run past the frames does not stretch mvhd or the archive EXTINF.
+// When the next segment is known and its stream time agrees with absolute time,
+// this is the distance between the two starts: the last frames overlap the next
+// segment's first samples of another track, and counting the overlap makes the
+// archive timeline run ahead of the picture. Otherwise video wins, so an LPCM
+// track whose sample durations run past the frames does not stretch mvhd or the
+// archive EXTINF.
 func (s *formatFMP4Segment) mediaDuration() time.Duration {
 	if s.hasNextStart && s.nextStartDTS > s.startDTS {
-		return s.nextStartDTS - s.startDTS
+		duration := s.nextStartDTS - s.startDTS
+		drift := duration - s.nextStartNTP.Sub(s.startNTP)
+		if drift >= -ntpDriftTolerance && drift <= ntpDriftTolerance {
+			return duration
+		}
 	}
 	if s.hasVideo && s.videoEnd > s.startDTS {
 		return s.videoEnd - s.startDTS

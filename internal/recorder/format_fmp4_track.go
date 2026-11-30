@@ -155,6 +155,7 @@ func (t *formatFMP4Track) write(sample *formatFMP4Sample) error {
 
 		t.f.currentSegment.hasNextStart = true
 		t.f.currentSegment.nextStartDTS = oldestDTS
+		t.f.currentSegment.nextStartNTP = oldestNTP
 		err = t.f.currentSegment.close()
 		if err != nil {
 			return err

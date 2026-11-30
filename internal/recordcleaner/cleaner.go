@@ -146,50 +146,43 @@ func (c *Cleaner) run() {
 	defer close(c.done)
 
 	next := c.doRun()
+	timer := time.NewTimer(next)
+	defer timer.Stop()
+	nextRun := time.Now().Add(next)
+
+	resetTimer := func(next time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		nextRun = time.Now().Add(next)
+		timer.Reset(next)
+	}
 
 	for {
-		timer := time.NewTimer(next)
 		select {
 		case <-timer.C:
-			next = c.doRun()
+			resetTimer(c.doRun())
 
 		case <-c.chKick:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 			c.Log(logger.Info, "disk pressure kick: running cleanup now")
-			next = c.doRun()
+			resetTimer(c.doRun())
 
 		case cnf := <-c.chReloadPathConfs:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 			c.PathConfs = cnf
-			next = c.cleanInterval(false)
+			if next := c.cleanInterval(false); next < time.Until(nextRun) {
+				resetTimer(next)
+			}
 
 		case st := <-c.chReloadStorages:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 			c.Storages = st
-			next = c.cleanInterval(false)
+			if next := c.cleanInterval(false); next < time.Until(nextRun) {
+				resetTimer(next)
+			}
 
 		case <-c.ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 			return
 		}
 	}
@@ -213,6 +206,9 @@ func (c *Cleaner) cleanInterval(spacePressure bool) time.Duration {
 }
 
 func (c *Cleaner) doRun() time.Duration {
+	if c.ctx == nil {
+		c.ctx = context.Background()
+	}
 	if c.MaintMu != nil {
 		c.MaintMu.Lock()
 		defer c.MaintMu.Unlock()

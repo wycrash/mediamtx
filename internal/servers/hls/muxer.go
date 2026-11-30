@@ -164,7 +164,7 @@ func (m *muxer) runInner() error {
 	}()
 
 	var activityCheckTimer *time.Timer
-	if m.author != nil {
+	if m.author != nil && m.closeAfter > 0 {
 		activityCheckTimer = time.NewTimer(max(time.Duration(m.closeAfter)/3, 1*time.Second))
 	} else {
 		activityCheckTimer = emptyTimer()

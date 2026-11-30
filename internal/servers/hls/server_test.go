@@ -419,6 +419,10 @@ func TestServerSessionSecretAfterMuxerClose(t *testing.T) {
 	defer res.Body.Close()
 	require.Equal(t, http.StatusNotFound, res.StatusCode)
 
+	newMI, err := sx.getMuxerInstance()
+	require.NoError(t, err)
+	require.NotSame(t, mi, newMI)
+
 	res, err = http.Get("http://127.0.0.1:8888/stream/stream.m3u8?session=" + uuid.NewString())
 	require.NoError(t, err)
 	defer res.Body.Close()
@@ -626,16 +630,17 @@ func TestServerRead(t *testing.T) {
 				}
 
 				writeData := func() {
+					ntp := time.Now()
 					for i := range 2 {
 						subStream.WriteUnit(test.MediaH264, test.FormatH264, &unit.Unit{
-							NTP: time.Time{},
+							NTP: ntp.Add(time.Duration(i) * time.Second),
 							PTS: int64(i) * 90000,
 							Payload: unit.PayloadH264{
 								{5, 1}, // IDR
 							},
 						})
 						subStream.WriteUnit(test.MediaMPEG4Audio, test.FormatMPEG4Audio, &unit.Unit{
-							NTP:     time.Time{},
+							NTP:     ntp.Add(time.Duration(i) * time.Second),
 							PTS:     int64(i) * 44100,
 							Payload: unit.PayloadMPEG4Audio{{1, 2}},
 						})

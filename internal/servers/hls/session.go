@@ -51,19 +51,21 @@ type session struct {
 	pathManager     serverPathManager
 	server          sessionServer
 
-	ctx             context.Context
-	ctxCancel       func()
-	ip              string
-	uuid            uuid.UUID
-	secret          uuid.UUID
-	created         time.Time
-	userMutex       sync.RWMutex
-	user            string
-	expiresAt       *time.Time
-	lastRequestTime atomic.Int64
-	bytesSent       atomic.Uint64
-	muxerInstance   *muxerInstance
-	innerErr        error
+	ctx              context.Context
+	ctxCancel        func()
+	ip               string
+	uuid             uuid.UUID
+	secret           uuid.UUID
+	created          time.Time
+	userMutex        sync.RWMutex
+	user             string
+	expiresAt        *time.Time
+	lastRequestTime  atomic.Int64
+	bytesSent        atomic.Uint64
+	sourceOnDemand   bool
+	muxerInstanceMux sync.RWMutex
+	muxerInstance    *muxerInstance
+	innerErr         error
 
 	chReady chan struct{}
 }
@@ -184,21 +186,12 @@ func (s *session) runInner2(errGroupCtx context.Context, errGroup *errgroup.Grou
 	s.expiresAt = res.AuthRes.ExpiresAt
 	s.userMutex.Unlock()
 
-	muxer, err := s.server.getOrCreateMuxer(
-		s.pathName,
-		s,
-		res.Path.SafeConf().SourceOnDemand,
-	)
+	s.sourceOnDemand = res.Path.SafeConf().SourceOnDemand
+
+	muxerInstance, err := s.getMuxerInstance()
 	if err != nil {
 		return err
 	}
-
-	muxerInstance := muxer.getInstance()
-	if muxerInstance == nil {
-		return fmt.Errorf("muxer instance not available")
-	}
-
-	s.muxerInstance = muxerInstance
 
 	reader := &stream.Reader{
 		Parent: s,
@@ -238,6 +231,11 @@ func (s *session) runInner2(errGroupCtx context.Context, errGroup *errgroup.Grou
 		activityCheckTimer.Stop()
 	}()
 
+	var muxerInstanceDone <-chan struct{}
+	if s.isCDN {
+		muxerInstanceDone = muxerInstance.ctx.Done()
+	}
+
 	for {
 		select {
 		case <-errGroupCtx.Done():
@@ -249,30 +247,36 @@ func (s *session) runInner2(errGroupCtx context.Context, errGroup *errgroup.Grou
 			}
 			activityCheckTimer = time.NewTimer(sessionInactivityCheckPeriod)
 
-		case <-muxerInstance.ctx.Done():
-			if s.isCDN {
-				return fmt.Errorf("muxer instance closed")
-			}
-
-			absoluteEndTimer := time.NewTimer(sessionCloseAfterInactivity)
-			defer absoluteEndTimer.Stop()
-
-			for {
-				select {
-				case <-errGroupCtx.Done():
-					return fmt.Errorf("terminated")
-
-				case <-activityCheckTimer.C:
-					if time.Since(time.Unix(0, s.lastRequestTime.Load())) > sessionCloseAfterInactivity {
-						return fmt.Errorf("inactive")
-					}
-
-				case <-absoluteEndTimer.C:
-					return fmt.Errorf("muxer instance closed")
-				}
-			}
+		case <-muxerInstanceDone:
+			return fmt.Errorf("muxer instance closed")
 		}
 	}
+}
+
+func (s *session) getMuxerInstance() (*muxerInstance, error) {
+	s.muxerInstanceMux.RLock()
+	instance := s.muxerInstance
+	s.muxerInstanceMux.RUnlock()
+
+	if instance != nil && instance.ctx.Err() == nil {
+		return instance, nil
+	}
+
+	muxer, err := s.server.getOrCreateMuxer(s.pathName, s, s.sourceOnDemand)
+	if err != nil {
+		return nil, err
+	}
+
+	instance = muxer.getInstance()
+	if instance == nil {
+		return nil, fmt.Errorf("muxer instance not available")
+	}
+
+	s.muxerInstanceMux.Lock()
+	s.muxerInstance = instance
+	s.muxerInstanceMux.Unlock()
+
+	return instance, nil
 }
 
 func (s *session) handleRequest(ctx *gin.Context, q url.Values) error {
@@ -316,7 +320,12 @@ func (s *session) handleRequest(ctx *gin.Context, q url.Values) error {
 		}
 	}
 
-	s.muxerInstance.handleRequest(ctx, s.isCDN)
+	muxerInstance, err := s.getMuxerInstance()
+	if err != nil {
+		return err
+	}
+
+	muxerInstance.handleRequest(ctx, s.isCDN)
 	return nil
 }
 
