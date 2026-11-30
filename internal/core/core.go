@@ -274,6 +274,11 @@ type Core struct {
 	chAPIRestart                 chan struct{}
 	upgradeMu                    sync.Mutex
 
+	chConfPersist       chan *conf.Conf
+	chConfPersistErrors chan error
+	confPersistDone     chan struct{}
+	saveConf            func(string, any) error
+
 	// out
 	done chan struct{}
 }
@@ -372,6 +377,10 @@ func New(args []string) (*Core, bool) {
 		chAPIConfigPathReplace:       make(chan configPathReplaceReq),
 		chAPIConfigPathDelete:        make(chan configPathDeleteReq),
 		chAPIRestart:                 make(chan struct{}, 1),
+		chConfPersist:                make(chan *conf.Conf, 1),
+		chConfPersistErrors:          make(chan error, 1),
+		confPersistDone:              make(chan struct{}),
+		saveConf:                     confpersist.Save,
 		done:                         make(chan struct{}),
 	}
 
@@ -404,6 +413,7 @@ func New(args []string) (*Core, bool) {
 		return nil, false
 	}
 
+	go p.runConfPersist()
 	go p.run()
 
 	return p, true
@@ -476,45 +486,30 @@ outer:
 
 		case req := <-p.chAPIConfigGlobalPatch:
 			newConf, err := p.doAPIConfigGlobalPatch(req.conf)
-			if err = p.acceptConfig(newConf, err, req.res); err != nil {
-				p.Log(logger.Error, "%s", err)
-				break outer
-			}
+			p.acceptConfig(newConf, err, req.res)
 
 		case req := <-p.chAPIConfigPathDefaultsPatch:
 			newConf, err := p.doAPIConfigPathDefaultsPatch(req.conf)
-			if err = p.acceptConfig(newConf, err, req.res); err != nil {
-				p.Log(logger.Error, "%s", err)
-				break outer
-			}
+			p.acceptConfig(newConf, err, req.res)
 
 		case req := <-p.chAPIConfigPathAdd:
 			newConf, err := p.doAPIConfigPathAdd(req.name, req.conf)
-			if err = p.acceptConfig(newConf, err, req.res); err != nil {
-				p.Log(logger.Error, "%s", err)
-				break outer
-			}
+			p.acceptConfig(newConf, err, req.res)
 
 		case req := <-p.chAPIConfigPathPatch:
 			newConf, err := p.doAPIConfigPathPatch(req.name, req.conf)
-			if err = p.acceptConfig(newConf, err, req.res); err != nil {
-				p.Log(logger.Error, "%s", err)
-				break outer
-			}
+			p.acceptConfig(newConf, err, req.res)
 
 		case req := <-p.chAPIConfigPathReplace:
 			newConf, err := p.doAPIConfigPathReplace(req.name, req.conf)
-			if err = p.acceptConfig(newConf, err, req.res); err != nil {
-				p.Log(logger.Error, "%s", err)
-				break outer
-			}
+			p.acceptConfig(newConf, err, req.res)
 
 		case req := <-p.chAPIConfigPathDelete:
 			newConf, err := p.doAPIConfigPathDelete(req.name)
-			if err = p.acceptConfig(newConf, err, req.res); err != nil {
-				p.Log(logger.Error, "%s", err)
-				break outer
-			}
+			p.acceptConfig(newConf, err, req.res)
+
+		case err := <-p.chConfPersistErrors:
+			p.Log(logger.Error, "failed to persist configuration to %s: %s", confpersist.JSONPath(p.confPath), err)
 
 		case <-interrupt:
 			p.Log(logger.Info, "shutting down gracefully")
@@ -526,6 +521,8 @@ outer:
 	}
 
 	p.ctxCancel()
+	close(p.chConfPersist)
+	<-p.confPersistDone
 
 	p.closeResources(nil)
 
@@ -1612,19 +1609,30 @@ func (p *Core) closeResourcesFrom(currentConf *conf.Conf, newConf *conf.Conf) {
 	}
 }
 
-// acceptConfig stores a validated configuration and unblocks the API caller
-// before path, index and ONVIF work. The caller can list the new path while
-// that work is still running.
-func (p *Core) acceptConfig(newConf *conf.Conf, validateErr error, res chan error) error {
+func (p *Core) acceptConfig(newConf *conf.Conf, validateErr error, res chan error) {
 	if validateErr != nil {
 		res <- validateErr
-		return nil
+		return
 	}
+
 	oldConf := p.conf.Load()
 	p.conf.Store(newConf)
-	p.persistConf(newConf)
+
+	// activateConf can restart the API server that is waiting for this response.
 	res <- nil
-	return p.activateConf(oldConf, newConf)
+
+	err := p.activateConf(oldConf, newConf)
+	if err != nil {
+		p.Log(logger.Error, "failed to apply configuration: %s", err)
+		p.conf.Store(oldConf)
+		rollbackErr := p.activateConf(newConf, oldConf)
+		if rollbackErr != nil {
+			p.Log(logger.Error, "failed to roll back configuration: %s", rollbackErr)
+		}
+		return
+	}
+
+	p.persistConf(newConf)
 }
 
 func (p *Core) reloadConf(newConf *conf.Conf) error {
@@ -1641,7 +1649,9 @@ func (p *Core) activateConf(oldConf *conf.Conf, newConf *conf.Conf) error {
 
 	err := p.createResources(false)
 	if err != nil {
-		p.logger = oldLogger
+		if p.logger != oldLogger {
+			p.logger = oldLogger
+		}
 		return err
 	}
 
@@ -1864,9 +1874,27 @@ func (p *Core) persistConf(newConf *conf.Conf) {
 		return
 	}
 
-	jp := confpersist.JSONPath(p.confPath)
-	err := confpersist.Save(jp, newConf)
-	if err != nil {
-		p.Log(logger.Error, "failed to persist configuration to %s: %s", jp, err)
+	select {
+	case p.chConfPersist <- newConf:
+	default:
+		select {
+		case <-p.chConfPersist:
+		default:
+		}
+		p.chConfPersist <- newConf
+	}
+}
+
+func (p *Core) runConfPersist() {
+	defer close(p.confPersistDone)
+
+	for newConf := range p.chConfPersist {
+		err := p.saveConf(confpersist.JSONPath(p.confPath), newConf)
+		if err != nil {
+			select {
+			case p.chConfPersistErrors <- err:
+			default:
+			}
+		}
 	}
 }

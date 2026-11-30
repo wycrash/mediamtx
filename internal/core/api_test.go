@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -344,6 +345,119 @@ func TestAPIPathsList(t *testing.T) {
 			}},
 		}, out)
 	})
+}
+
+func TestAPIConfigGlobalPatchApplyError(t *testing.T) {
+	p, ok := newInstance(t, "api: yes\nplayback: no\n")
+	require.True(t, ok)
+	defer p.Close()
+
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: tr}
+
+	apiServer := p.api
+	rtspServer := p.rtspServer
+	pathManager := p.pathManager
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+
+	body, err := json.Marshal(map[string]any{
+		"playback":        true,
+		"playbackAddress": address,
+	})
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPatch, "http://localhost:9997/v3/config/global/patch", bytes.NewReader(body))
+	require.NoError(t, err)
+	res, err := hc.Do(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, http.StatusOK, res.StatusCode)
+
+	require.Eventually(t, func() bool {
+		return !p.conf.Load().Playback
+	}, 3*time.Second, 10*time.Millisecond)
+	httpRequest(t, hc, http.MethodPatch, "http://localhost:9997/v3/config/global/patch", map[string]any{}, nil)
+
+	select {
+	case <-p.done:
+		t.Fatal("core terminated after an API configuration error")
+	default:
+	}
+	require.False(t, p.conf.Load().Playback)
+	require.Nil(t, p.playbackServer)
+	require.Same(t, apiServer, p.api)
+	require.Same(t, rtspServer, p.rtspServer)
+	require.Same(t, pathManager, p.pathManager)
+
+	require.NoError(t, listener.Close())
+	httpRequest(t, hc, http.MethodPatch, "http://localhost:9997/v3/config/global/patch", map[string]any{
+		"playback":        true,
+		"playbackAddress": address,
+	}, nil)
+	httpRequest(t, hc, http.MethodPatch, "http://localhost:9997/v3/config/global/patch", map[string]any{}, nil)
+	require.True(t, p.conf.Load().Playback)
+	require.NotNil(t, p.playbackServer)
+	require.Same(t, apiServer, p.api)
+	require.Same(t, rtspServer, p.rtspServer)
+	require.Same(t, pathManager, p.pathManager)
+}
+
+func TestAPIConfigGlobalPatchApplyErrorWithServerRestart(t *testing.T) {
+	p, ok := newInstance(t, "api: yes\n"+
+		"rtmp: no\n"+
+		"hls: no\n"+
+		"webrtc: no\n"+
+		"srt: no\n"+
+		"moq: no\n")
+	require.True(t, ok)
+	defer p.Close()
+
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: tr}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	oldAddress := p.conf.Load().RTSPAddress
+
+	body, err := json.Marshal(map[string]any{"rtspAddress": listener.Addr().String()})
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPatch, "http://localhost:9997/v3/config/global/patch", bytes.NewReader(body))
+	require.NoError(t, err)
+	res, err := hc.Do(req)
+	require.NoError(t, err)
+	res.Body.Close()
+	require.Equal(t, http.StatusOK, res.StatusCode)
+
+	require.Eventually(t, func() bool {
+		return p.conf.Load().RTSPAddress == oldAddress
+	}, 3*time.Second, 10*time.Millisecond)
+
+	require.Eventually(t, func() bool {
+		req, requestErr := http.NewRequest(http.MethodPatch, "http://localhost:9997/v3/config/global/patch",
+			strings.NewReader("{}"))
+		if requestErr != nil {
+			return false
+		}
+		res, requestErr := hc.Do(req)
+		if requestErr != nil {
+			return false
+		}
+		res.Body.Close()
+		return res.StatusCode == http.StatusOK
+	}, 3*time.Second, 20*time.Millisecond)
+
+	select {
+	case <-p.done:
+		t.Fatal("core terminated after an RTSP configuration error")
+	default:
+	}
+	require.NotNil(t, p.rtspServer)
+	require.NotNil(t, p.api)
 }
 
 func TestAPIConfigGlobalPatchDisableAPI(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,68 @@ import (
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/confpersist"
 )
+
+func TestConfPersistAPIDoesNotBlockResponse(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "mediamtx.yml")
+	err := os.WriteFile(confPath, []byte("api: yes\n"+
+		"apiAddress: 127.0.0.1:19997\n"+
+		"rtsp: no\n"+
+		"rtmp: no\n"+
+		"hls: no\n"+
+		"webrtc: no\n"+
+		"srt: no\n"+
+		"moq: no\n"), 0o644)
+	require.NoError(t, err)
+
+	p, ok := New([]string{confPath})
+	require.True(t, ok)
+	defer p.Close()
+
+	saveStarted := make(chan struct{})
+	saveRelease := make(chan struct{})
+	defer close(saveRelease)
+	p.saveConf = func(path string, value any) error {
+		close(saveStarted)
+		<-saveRelease
+		return confpersist.Save(path, value)
+	}
+
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: tr}
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:19997/v3/config/paths/add/newcam",
+		strings.NewReader(`{"source":"rtsp://new"}`))
+	require.NoError(t, err)
+
+	type result struct {
+		statusCode int
+		err        error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		res, requestErr := hc.Do(req)
+		if requestErr != nil {
+			resultCh <- result{err: requestErr}
+			return
+		}
+		defer res.Body.Close()
+		resultCh <- result{statusCode: res.StatusCode}
+	}()
+
+	select {
+	case <-saveStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("configuration save did not start")
+	}
+
+	select {
+	case res := <-resultCh:
+		require.NoError(t, res.err)
+		require.Equal(t, http.StatusOK, res.statusCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("API response is blocked by configuration save")
+	}
+}
 
 func TestConfPersistAPI(t *testing.T) {
 	dir := t.TempDir()
