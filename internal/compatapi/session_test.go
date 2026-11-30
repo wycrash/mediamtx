@@ -48,6 +48,8 @@ func TestRequestPathName(t *testing.T) {
 	require.Equal(t, "cam1", requestPathName("/cam1/index-1786648330-89.fmp4.m3u8"))
 	require.Equal(t, "cam1", requestPathName("/cam1/archive-1786643672-658.mp4"))
 	require.Equal(t, "group/cam1", requestPathName("/group/cam1/archive-1786643672-658.mp4"))
+	require.Equal(t, "cam1", requestPathName("/cam1/timelapse-1786643672-3600.mp4"))
+	require.Equal(t, "group/cam1", requestPathName("/group/cam1/timelapse-1786643672-3600.mp4"))
 	require.Equal(t, "group/cam1", requestPathName("/group/cam1/index-1000-60.m3u8"))
 	require.Equal(t, "group/cam1", requestPathName("/group/cam1/mono-1000-60.m3u8"))
 	require.Equal(t, "cam1", requestPathName("/cam1/2024/01/02/03/04/05.mp4"))

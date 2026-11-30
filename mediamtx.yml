@@ -260,6 +260,8 @@ playbackTrustedProxies: []
 # - GET|HEAD /{path}/{unix}-preview.mp4       (alias of dated preview)
 #   fMP4: last IDR at/before t; mpegts: first IDR of the segment file
 # - GET /{path}/archive-{start}-{duration}.mp4 (archive mp4 if fmp4 segments)
+# - GET|HEAD /{path}/timelapse-{start}-{duration}.mp4 (keyframe timelapse MP4, no ffmpeg)
+#   query: interval=<sec> (default 1), fps=<1..60> (default 25)
 # - GET /{path}/preview.mp4                   (latest segment, same 1-frame MP4)
 # - GET /{path}/preview.jpeg                  (same as preview.mp4; native, no JPEG decode)
 # - GET /{path}/video.m3u8                    (live HLS alias of index.m3u8)

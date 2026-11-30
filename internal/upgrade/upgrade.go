@@ -17,11 +17,18 @@ import (
 	"github.com/minio/selfupdate"
 )
 
+// todo; for test custom repo
 const (
-	gitRepo     = "https://github.com/wycrash/mediamtx"
-	downloadURL = "https://github.com/wycrash/mediamtx/releases/download/%s/mediamtx_%s_%s_%s.%s"
+	gitRepo     = "https://ipdom.by/software/mediamtx"
+	downloadURL = "https://ipdom.by/software/mediamtx/releases/download/%s/mediamtx_%s_%s_%s.%s"
 	executable  = "mediamtx"
 )
+
+//const (
+//	gitRepo     = "https://github.by/wycrash/mediamtx"
+//	downloadURL = "https://github.com/wycrash/mediamtx/releases/download/%s/mediamtx_%s_%s_%s.%s"
+//	executable  = "mediamtx"
+//)
 
 var (
 	tagsRegexp    = regexp.MustCompile(`^refs/tags/(v1\.[0-9]+\.[0-9]+)$`)

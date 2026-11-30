@@ -15,6 +15,7 @@ require (
 	github.com/bluenviron/gortsplib/v5 v5.6.5
 	github.com/bluenviron/mediacommon/v2 v2.9.4
 	github.com/datarhei/gosrt v0.11.1-0.20260812091715-a77b40bb4b76
+	github.com/denisbrodbeck/machineid v1.0.1
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/gin-contrib/pprof v1.5.5
 	github.com/gin-gonic/gin v1.12.0
@@ -118,3 +119,5 @@ require (
 )
 
 replace github.com/bluenviron/gohlslib/v2 => ./third_party/gohlslib
+
+replace github.com/asticode/go-astits => ./third_party/go-astits

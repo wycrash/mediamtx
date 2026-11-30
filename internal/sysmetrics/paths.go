@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/recordstore"
@@ -50,13 +51,25 @@ func recordRoot(recordPath string) string {
 	if err != nil {
 		abs = recordPath
 	}
+	abs = filepath.Clean(abs)
+
+	// Storage disks are concrete directories. CommonPath is for record templates:
+	// with no "%" it drops the final segment (/mnt/sdb1 -> /mnt), and statfs then
+	// reports the parent filesystem. Keep the configured path; the collector
+	// resolves it to the real mount point.
+	if !strings.Contains(recordPath, "%") && !strings.Contains(abs, "%") {
+		if abs == "" || abs == "." {
+			return recordPath
+		}
+		return abs
+	}
 
 	common := recordstore.CommonPath(abs)
-	if common == "" {
-		common = filepath.Dir(abs)
-	}
 	if common == "" || common == "." {
-		common = abs
+		if abs == "" || abs == "." {
+			return recordPath
+		}
+		return abs
 	}
 	return common
 }

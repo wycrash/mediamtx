@@ -579,6 +579,44 @@ func TestGenerateArchiveWindowM3U8IndexedTrimsChunks(t *testing.T) {
 	require.Equal(t, 12, strings.Count(full, "#EXTINF:"))
 }
 
+func TestMidnightTailChunkUsesStartAndNegativeTd(t *testing.T) {
+	midnight := time.Date(2026, 11, 10, 0, 0, 0, 0, time.Local)
+	// 6s chunks from 23:59:40, so one chunk runs 23:59:58–00:00:04 and contains midnight.
+	fileStart := midnight.Add(-20 * time.Second)
+	var chunks []hlsMediaChunk
+	for i := 0; i < 10; i++ {
+		chunks = append(chunks, hlsMediaChunk{
+			Off:       int64(100 + i*100),
+			N:         1,
+			Duration:  6 * time.Second,
+			PTSStart:  time.Duration(i) * 6 * time.Second,
+			PTSEnd:    time.Duration(i+1) * 6 * time.Second,
+			MoofCount: 1,
+		})
+	}
+	segs := []*IndexedSegment{
+		{
+			Rel:   "y.mp4",
+			Start: fileStart,
+			fmp4:  fmp4SegMeta{Duration: time.Minute, MoofCount: 10, Ready: true, Chunks: chunks},
+		},
+		{
+			Rel:   "t.mp4",
+			Start: midnight.Add(36 * time.Second),
+			fmp4:  fmp4SegMeta{Duration: time.Minute, MoofCount: 1, Ready: true},
+		},
+	}
+
+	body := GenerateArchiveWindowM3U8Indexed(conf.RecordFormatFMP4, segs, time.Minute, 6*time.Second,
+		0, midnight, midnight.Add(time.Minute))
+
+	require.Contains(t, body, "#EXT-X-START:TIME-OFFSET=2.000,PRECISE=YES")
+	require.Contains(t, body, "y.mp4?hls=media&off=400&n=1&sn=3&td=-18000")
+	require.NotContains(t, body, "off=100&")
+	require.NotContains(t, body, "off=300&")
+	require.Contains(t, body, "t.mp4?hls=media")
+}
+
 func TestGenerateArchiveM3U8IndexedFMP4PDTJumpsAcrossHole(t *testing.T) {
 	base := time.Unix(1000, 0).UTC()
 	body := GenerateArchiveM3U8Indexed(conf.RecordFormatFMP4, []*IndexedSegment{

@@ -60,3 +60,18 @@ https://dvr.example.com/cam1/whep
 ## Control API
 
 `/v3/` снаружи открыт. Чтобы закрыть, в `mediamtx-http.conf` раскомментируй `allow` / `deny` в `location ^~ /v3/`.
+
+
+## LogRotate
+
+sudo nano /etc/logrotate.d/mediamtx
+/var/log/mediamtx/mediamtx.log {
+    daily
+    copytruncate
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+}
+

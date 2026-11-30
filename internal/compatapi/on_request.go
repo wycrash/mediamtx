@@ -27,12 +27,13 @@ import (
 
 var (
 	// mono- is a Flussonic alias for index- (future track-filter hook; currently identical).
-	archivePlaylistRegexp = regexp.MustCompile(`^(.*)/(?:index|archive|mono)-(\d+)-(\d+)(?:\.fmp4)?\.m3u8$`)
-	archiveDownloadRegexp = regexp.MustCompile(`^(.*)/archive-(\d+)-(\d+)\.mp4$`)
-	timeshiftAbsRegexp    = regexp.MustCompile(`^(.*)/(?:mono-)?timeshift_abs-(\d+)(?:\.fmp4)?\.m3u8$`)
-	timeshiftRelRegexp    = regexp.MustCompile(`^(.*)/(?:mono-)?timeshift_rel-(\d+)(?:\.fmp4)?\.m3u8$`)
-	previewUnixRegexp     = regexp.MustCompile(`^(.*)/(\d{10,13})-preview\.mp4$`)
-	previewRegexp         = regexp.MustCompile(
+	archivePlaylistRegexp   = regexp.MustCompile(`^(.*)/(?:index|archive|mono)-(\d+)-(\d+)(?:\.fmp4)?\.m3u8$`)
+	archiveDownloadRegexp   = regexp.MustCompile(`^(.*)/archive-(\d+)-(\d+)\.mp4$`)
+	timelapseDownloadRegexp = regexp.MustCompile(`^(.*)/timelapse-(\d+)-(\d+)\.mp4$`)
+	timeshiftAbsRegexp      = regexp.MustCompile(`^(.*)/(?:mono-)?timeshift_abs-(\d+)(?:\.fmp4)?\.m3u8$`)
+	timeshiftRelRegexp      = regexp.MustCompile(`^(.*)/(?:mono-)?timeshift_rel-(\d+)(?:\.fmp4)?\.m3u8$`)
+	previewUnixRegexp       = regexp.MustCompile(`^(.*)/(\d{10,13})-preview\.mp4$`)
+	previewRegexp           = regexp.MustCompile(
 		`^(.+)/(\d{4})/(\d{2})/(\d{2})/(\d{2})/(\d{2})/(\d{2})(?:-preview)?\.mp4$`)
 )
 
@@ -71,6 +72,9 @@ func requestPathName(rawPath string) string {
 	if m := archiveDownloadRegexp.FindStringSubmatch(pa); m != nil {
 		return m[1]
 	}
+	if m := timelapseDownloadRegexp.FindStringSubmatch(pa); m != nil {
+		return m[1]
+	}
 	if m := previewRegexp.FindStringSubmatch(pa); m != nil {
 		return m[1]
 	}
@@ -101,7 +105,7 @@ func (s *Server) onRequest(ctx *gin.Context) {
 
 	pa := strings.TrimPrefix(ctx.Request.URL.Path, "/")
 	if pa == "" {
-		ctx.String(http.StatusOK, "MediaMTX compat API")
+		ctx.String(http.StatusOK, "OK") //MediaMTX compat API
 		return
 	}
 
@@ -168,6 +172,12 @@ func (s *Server) onRequest(ctx *gin.Context) {
 		startUnix, _ := strconv.ParseInt(m[2], 10, 64)
 		durSec, _ := strconv.ParseInt(m[3], 10, 64)
 		s.onArchiveMP4(ctx, m[1], time.Unix(unixFromURL(startUnix), 0).UTC(), time.Duration(durSec)*time.Second)
+
+	case timelapseDownloadRegexp.MatchString(pa):
+		m := timelapseDownloadRegexp.FindStringSubmatch(pa)
+		startUnix, _ := strconv.ParseInt(m[2], 10, 64)
+		durSec, _ := strconv.ParseInt(m[3], 10, 64)
+		s.onTimelapseMP4(ctx, m[1], time.Unix(unixFromURL(startUnix), 0).UTC(), time.Duration(durSec)*time.Second)
 
 	case previewRegexp.MatchString(pa):
 		m := previewRegexp.FindStringSubmatch(pa)

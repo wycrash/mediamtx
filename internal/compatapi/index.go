@@ -3357,6 +3357,10 @@ func (idx *Index) SegmentsInWindow(pathName string, start time.Time, duration ti
 		return nil
 	}
 	days := daysForWindow(pe.days, start, end)
+	dayNames := make([]string, len(pe.days))
+	for i, d := range pe.days {
+		dayNames[i] = d.Date
+	}
 	liveOnly := len(days) == 0 && len(pe.segments) > 0
 	nominal := pe.segmentDuration
 	idx.mutex.RUnlock()
@@ -3393,6 +3397,13 @@ func (idx *Index) SegmentsInWindow(pathName string, start time.Time, duration ti
 	for _, day := range days {
 		out = append(out, collect(idx.segsForDay(pathName, day))...)
 	}
+	// A file is stored under the day it started, so the one that runs through
+	// local midnight lives in yesterday's folder. daysForWindow drops that day
+	// when the window starts at 00:00. Keep only that one file; chunk trim
+	// then leaves the single chunk that covers midnight.
+	if spill := midnightSpillDay(start, end, nominal, dayNames); spill != "" && !dayListed(days, spill) {
+		out = appendSpillSegment(out, lastOverlappingSegment(idx.segsForDay(pathName, spill), start, end, nominal))
+	}
 	// Days listed in meta but not yet pinned/cached (or only RAM live segs):
 	// fall back to in-memory segments so playlist never goes empty while recording.
 	if len(out) == 0 {
@@ -3406,6 +3417,65 @@ func (idx *Index) SegmentsInWindow(pathName string, start time.Time, duration ti
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
 	return out
+}
+
+// midnightSpillDay is yesterday when the window starts in the first segment
+// after local midnight. A file that long can still be playing, and it is
+// filed under the day it started. Empty when yesterday is not indexed or the
+// window begins earlier (that day is already selected) or later.
+func midnightSpillDay(start, end time.Time, nominal time.Duration, days []string) string {
+	if nominal <= 0 || len(days) == 0 || !end.After(start) {
+		return ""
+	}
+	local := start.In(time.Local)
+	midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local)
+	if start.Before(midnight) || !start.Before(midnight.Add(nominal)) {
+		return ""
+	}
+	prev := midnight.AddDate(0, 0, -1).Format("2006-01-02")
+	if !dayListed(days, prev) {
+		return ""
+	}
+	return prev
+}
+
+func dayListed(days []string, day string) bool {
+	for _, d := range days {
+		if d == day {
+			return true
+		}
+	}
+	return false
+}
+
+func lastOverlappingSegment(segs []*IndexedSegment, start, end time.Time, nominal time.Duration) *IndexedSegment {
+	var tail *IndexedSegment
+	for _, s := range segs {
+		if s.Start.After(end) {
+			break
+		}
+		if !segmentOverlaps(s, start, end, nominal) {
+			continue
+		}
+		cp := *s
+		tail = &cp
+	}
+	return tail
+}
+
+func appendSpillSegment(out []*IndexedSegment, tail *IndexedSegment) []*IndexedSegment {
+	if tail == nil {
+		return out
+	}
+	name := tail.Name()
+	if name != "" {
+		for _, s := range out {
+			if s.Name() == name {
+				return out
+			}
+		}
+	}
+	return append(out, tail)
 }
 
 func segmentOverlaps(s *IndexedSegment, start, end time.Time, nominal time.Duration) bool {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,6 +100,19 @@ func (s *Server) SetWebRTCHandler(h http.Handler) {
 	s.mutex.Unlock()
 }
 
+// todo: remove this for test
+func (s *Server) middlewareHost(ctx *gin.Context) {
+	host := ctx.Request.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if !strings.EqualFold(host, "br.domofon38.ru") {
+		ctx.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	ctx.Next()
+}
+
 // Initialize starts the HTTP listener immediately. Index load and the first
 // reconcile run in the background so recorders can register live segments.
 func (s *Server) Initialize() error {
@@ -113,6 +127,7 @@ func (s *Server) Initialize() error {
 
 	router := gin.New()
 	router.SetTrustedProxies(s.TrustedProxies.ToTrustedProxies()) //nolint:errcheck
+	//router.Use(s.middlewareHost)
 	router.Use(s.middlewarePreflightRequests)
 	router.Use(s.middlewareSession)
 	router.NoRoute(s.onRequest)

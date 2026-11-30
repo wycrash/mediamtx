@@ -12,20 +12,22 @@ import (
 )
 
 type fakeSampler struct {
-	cpu        float64
-	procCPU    float64
-	cores      int
-	model      string
-	modelCalls int
-	total   uint64
-	used    uint64
-	avail   uint64
-	usedPct float64
-	rss     uint64
-	usage   diskUsage
-	parts   []partition
-	io      map[string]ioSample
-	net     []netSample
+	cpu         float64
+	procCPU     float64
+	cores       int
+	model       string
+	modelCalls  int
+	total       uint64
+	used        uint64
+	avail       uint64
+	usedPct     float64
+	rss         uint64
+	usage       diskUsage
+	usageByPath map[string]diskUsage
+	usagePaths  []string
+	parts       []partition
+	io          map[string]ioSample
+	net         []netSample
 }
 
 func (f *fakeSampler) cpuPercent() (float64, error) {
@@ -53,7 +55,11 @@ func (f *fakeSampler) processRSS() (uint64, error) {
 	return f.rss, nil
 }
 
-func (f *fakeSampler) diskUsage(_ string) (diskUsage, error) {
+func (f *fakeSampler) diskUsage(path string) (diskUsage, error) {
+	f.usagePaths = append(f.usagePaths, path)
+	if u, ok := f.usageByPath[path]; ok {
+		return u, nil
+	}
 	return f.usage, nil
 }
 
@@ -81,6 +87,21 @@ func TestRecordDirs(t *testing.T) {
 		filepath.Join(cwd, "other"),
 		filepath.Join(cwd, "recordings"),
 	}, dirs)
+}
+
+func TestRecordDirsKeepsStorageDisk(t *testing.T) {
+	sep := string(filepath.Separator)
+	sdb := sep + "mnt" + sep + "sdb1"
+	records := sdb + sep + "records"
+	sdc := sep + "mnt" + sep + "sdc1" + sep + "rec"
+
+	dirs := RecordDirs("%path/%Y-%m-%d/%H/%Y-%m-%d-%H-%M-%S-%s-%f", map[string]*conf.Path{
+		"cam": {StorageDisks: []string{sdb, records, sdc}},
+	})
+	require.Contains(t, dirs, sdb)
+	require.Contains(t, dirs, records)
+	require.Contains(t, dirs, sdc)
+	require.NotContains(t, dirs, sep+"mnt")
 }
 
 func TestCollectorSnapshot(t *testing.T) {
@@ -219,6 +240,78 @@ func TestCollectorDiskHealthError(t *testing.T) {
 	require.Len(t, snap.Disks, 1)
 	require.Equal(t, "error", snap.Disks[0].Status)
 	require.Contains(t, snap.Disks[0].Error, "device which does not exist")
+}
+
+func TestCollectorGroupsByMount(t *testing.T) {
+	sep := string(filepath.Separator)
+	root := sep
+	mnt := root + "mnt"
+	sdb := mnt + sep + "sdb1"
+	sdc := mnt + sep + "sdc1"
+	records := sdb + sep + "records"
+	rec := sdc + sep + "rec"
+
+	fake := &fakeSampler{
+		cores: 1,
+		usageByPath: map[string]diskUsage{
+			sdb: {total: 100, used: 10, free: 90, usedPercent: 10},
+			sdc: {total: 200, used: 50, free: 150, usedPercent: 25},
+		},
+		parts: []partition{
+			{mountpoint: root, device: "/dev/sda1"},
+			{mountpoint: mnt, device: "/dev/sda2"},
+			{mountpoint: sdb, device: "/dev/sdb1"},
+			{mountpoint: sdc, device: "/dev/sdc1"},
+		},
+		io: map[string]ioSample{
+			"sda1": {readBytes: 90000, writeBytes: 90000},
+			"sda2": {readBytes: 80000, writeBytes: 80000},
+			"sdb1": {readBytes: 1000, writeBytes: 2000},
+			"sdc1": {readBytes: 3000, writeBytes: 4000},
+		},
+	}
+	clock := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	c := &Collector{
+		Interval:    time.Hour,
+		RecordPaths: []string{records, rec, sdb},
+		sample:      fake,
+		now:         func() time.Time { return clock },
+		DiskHealth: func(path string) (bool, string) {
+			if path == rec {
+				return false, "not writable"
+			}
+			return true, ""
+		},
+	}
+	err := c.Initialize()
+	require.NoError(t, err)
+	defer c.Close()
+
+	fake.io["sdb1"] = ioSample{readBytes: 5000, writeBytes: 9000}
+	fake.io["sdc1"] = ioSample{readBytes: 7000, writeBytes: 8000}
+	clock = clock.Add(time.Second)
+	c.collect()
+
+	snap := c.Snapshot()
+	require.Len(t, snap.Disks, 2)
+	require.Equal(t, sdb, snap.Disks[0].Path)
+	require.Equal(t, uint64(100), snap.Disks[0].TotalBytes)
+	require.InDelta(t, 10, snap.Disks[0].UsedPercent, 0.001)
+	require.Equal(t, "ok", snap.Disks[0].Status)
+	require.InDelta(t, 4000, snap.Disks[0].ReadBytesPerSec, 0.1)
+	require.InDelta(t, 7000, snap.Disks[0].WriteBytesPerSec, 0.1)
+
+	require.Equal(t, sdc, snap.Disks[1].Path)
+	require.Equal(t, uint64(200), snap.Disks[1].TotalBytes)
+	require.InDelta(t, 25, snap.Disks[1].UsedPercent, 0.001)
+	require.Equal(t, "error", snap.Disks[1].Status)
+	require.Equal(t, "not writable", snap.Disks[1].Error)
+	require.InDelta(t, 4000, snap.Disks[1].ReadBytesPerSec, 0.1)
+
+	for _, p := range fake.usagePaths {
+		require.NotEqual(t, root, p)
+		require.NotEqual(t, mnt, p)
+	}
 }
 
 func TestIsLoopback(t *testing.T) {

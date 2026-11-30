@@ -12,6 +12,7 @@ import (
 
 	amp4 "github.com/abema/go-mp4"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
 )
 
 type fmp4InitCacheEntry struct {
@@ -184,31 +185,39 @@ func ExtractPreviewFMP4(fpath string, at time.Duration) ([]byte, error) {
 }
 
 func extractPreviewFMP4From(fpath string, from int64) ([]byte, error) {
-	f, err := os.Open(fpath)
+	codec, payload, err := extractKeyframeFMP4From(fpath, from)
 	if err != nil {
 		return nil, err
+	}
+	return marshalSingleFrameMP4(codec, payload)
+}
+
+func extractKeyframeFMP4From(fpath string, from int64) (codecs.Codec, []byte, error) {
+	f, err := os.Open(fpath)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer f.Close()
 
 	initSize, _, err := readFMP4InitHeader(f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	_, err = f.Seek(0, io.SeekStart)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	initBuf := make([]byte, initSize)
 	_, err = io.ReadFull(f, initBuf)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var init fmp4.Init
 	err = init.Unmarshal(bytes.NewReader(initBuf))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var videoTrack *fmp4.InitTrack
@@ -219,18 +228,18 @@ func extractPreviewFMP4From(fpath string, from int64) ([]byte, error) {
 		}
 	}
 	if videoTrack == nil {
-		return nil, errNoVideoTrack
+		return nil, nil, errNoVideoTrack
 	}
 
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if from < 0 {
 		from = 0
 	}
 	if from >= fi.Size() {
-		return nil, errNoVideoKeyframe
+		return nil, nil, errNoVideoKeyframe
 	}
 
 	// ReadBoxStructure always Seek(0); a SectionReader makes "0" the chosen moof.
@@ -307,10 +316,10 @@ func extractPreviewFMP4From(fpath string, from int64) ([]byte, error) {
 		return nil, nil
 	})
 	if err != nil && !errors.Is(err, errPreviewDone) {
-		return nil, err
+		return nil, nil, err
 	}
 	if !gotSample || len(payload) == 0 {
-		return nil, errNoVideoKeyframe
+		return nil, nil, errNoVideoKeyframe
 	}
-	return marshalSingleFrameMP4(videoTrack.Codec, payload)
+	return videoTrack.Codec, payload, nil
 }

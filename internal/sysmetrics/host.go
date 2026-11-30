@@ -71,7 +71,10 @@ func (s *hostSampler) processCPUPercent() (float64, error) {
 	if s.proc == nil {
 		return 0, nil
 	}
-	return s.proc.CPUPercent()
+	// Percent(0) is usage since the previous sample (same window as host
+	// cpu.Percent). Do not use Process.CPUPercent(): that is the average
+	// since process start and flattens into a near-constant line.
+	return s.proc.Percent(0)
 }
 
 func (s *hostSampler) cpuCores() (int, error) {

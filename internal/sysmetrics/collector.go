@@ -163,12 +163,17 @@ func (c *Collector) collect() {
 	}
 
 	nextDisk := make(map[string]ioSample, len(recordPaths))
-	for _, dir := range recordPaths {
+	for _, g := range groupByMount(recordPaths, parts) {
 		d := defs.APISystemMetricsDisk{
-			Path:   dir,
+			Path:   g.path,
 			Status: defs.APIDiskStatusOK,
 		}
-		usagePath := existingAncestor(dir)
+		// A resolved mount is sampled directly. Walking up to an ancestor would
+		// stat a different filesystem when the leaf is not a mount itself.
+		usagePath := g.path
+		if !g.matched {
+			usagePath = existingAncestor(g.path)
+		}
 		if u, err := c.sample.diskUsage(usagePath); err == nil {
 			d.TotalBytes = u.total
 			d.UsedBytes = u.used
@@ -176,19 +181,23 @@ func (c *Collector) collect() {
 			d.UsedPercent = u.usedPercent
 		}
 
-		io, ok := matchDiskIO(dir, parts, diskIO)
-		if ok {
-			nextDisk[d.Path] = io
-			if prev, found := prevDisk[d.Path]; found {
-				d.ReadBytesPerSec = perSec(prev.readBytes, io.readBytes, dt)
-				d.WriteBytesPerSec = perSec(prev.writeBytes, io.writeBytes, dt)
+		if g.matched {
+			if io, ok := ioForPartition(g.part, diskIO); ok {
+				nextDisk[d.Path] = io
+				if prev, found := prevDisk[d.Path]; found {
+					d.ReadBytesPerSec = perSec(prev.readBytes, io.readBytes, dt)
+					d.WriteBytesPerSec = perSec(prev.writeBytes, io.writeBytes, dt)
+				}
 			}
 		}
 
 		if c.DiskHealth != nil {
-			if ok, reason := c.DiskHealth(dir); !ok {
-				d.Status = defs.APIDiskStatusError
-				d.Error = reason
+			for _, dir := range g.dirs {
+				if ok, reason := c.DiskHealth(dir); !ok {
+					d.Status = defs.APIDiskStatusError
+					d.Error = reason
+					break
+				}
 			}
 		}
 
@@ -224,9 +233,48 @@ func perSec(prev, cur uint64, dt float64) float64 {
 	return float64(cur-prev) / dt
 }
 
-func matchDiskIO(path string, parts []partition, ios map[string]ioSample) (ioSample, bool) {
+// diskGroup is one monitored filesystem. Several recording directories on the
+// same mount share one row: path is the mount point, dirs are the configured roots.
+type diskGroup struct {
+	path    string
+	part    partition
+	matched bool
+	dirs    []string
+}
+
+// groupByMount maps each recording root to the longest partition mount that
+// contains it. Roots with no matching partition stay as their own row.
+func groupByMount(dirs []string, parts []partition) []diskGroup {
+	order := make([]string, 0, len(dirs))
+	groups := make(map[string]*diskGroup, len(dirs))
+	for _, dir := range dirs {
+		key := dir
+		part, ok := bestPartition(dir, parts)
+		if ok {
+			key = filepath.Clean(part.mountpoint)
+		}
+		g, exists := groups[key]
+		if !exists {
+			g = &diskGroup{path: key, part: part, matched: ok}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.dirs = append(g.dirs, dir)
+	}
+	slices.Sort(order)
+	out := make([]diskGroup, len(order))
+	for i, key := range order {
+		out[i] = *groups[key]
+	}
+	return out
+}
+
+// bestPartition returns the mount that contains path, preferring the longest
+// mount point so /mnt/sdb1 wins over /mnt and /.
+func bestPartition(path string, parts []partition) (partition, bool) {
 	bestLen := -1
 	var best partition
+	found := false
 	for _, p := range parts {
 		if !hasPathPrefix(path, p.mountpoint) {
 			continue
@@ -235,12 +283,14 @@ func matchDiskIO(path string, parts []partition, ios map[string]ioSample) (ioSam
 		if n > bestLen {
 			best = p
 			bestLen = n
+			found = true
 		}
 	}
-	if bestLen < 0 {
-		return ioSample{}, false
-	}
-	for _, key := range ioDeviceKeys(best.device) {
+	return best, found
+}
+
+func ioForPartition(p partition, ios map[string]ioSample) (ioSample, bool) {
+	for _, key := range ioDeviceKeys(p.device) {
 		if s, ok := ios[key]; ok {
 			return s, true
 		}

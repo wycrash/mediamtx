@@ -96,6 +96,38 @@ func TestIndexSegmentsInWindowIncludesOverlap(t *testing.T) {
 	require.Equal(t, "/b.mp4", out[1].Fpath())
 }
 
+func TestSegmentsInWindowKeepsMidnightTail(t *testing.T) {
+	idx := NewIndex()
+	idx.ReloadPathConfs(map[string]*conf.Path{
+		"cam1": {
+			Name:                  "cam1",
+			RecordSegmentDuration: conf.Duration(time.Minute),
+		},
+	})
+	midnight := time.Date(2026, 11, 10, 0, 0, 0, 0, time.Local)
+	prevStart := midnight.Add(-24 * time.Second)
+	todayStart := midnight.Add(36 * time.Second)
+	idx.Add("cam1", "/rec/2026-11-09/y.mp4", prevStart)
+	idx.SetFMP4Meta("cam1", "/rec/2026-11-09/y.mp4", fmp4SegMeta{Duration: time.Minute, Ready: true})
+	idx.Add("cam1", "/rec/2026-11-10/t.mp4", todayStart)
+	idx.SetFMP4Meta("cam1", "/rec/2026-11-10/t.mp4", fmp4SegMeta{Duration: time.Minute, Ready: true})
+	idx.mutex.Lock()
+	pe := idx.paths["cam1"]
+	pe.setDayNSeg(dvrDayDate(prevStart), 1)
+	pe.setDayNSeg(dvrDayDate(todayStart), 1)
+	idx.mutex.Unlock()
+
+	out := idx.SegmentsInWindow("cam1", midnight, time.Minute)
+	require.Len(t, out, 2)
+	require.Equal(t, "y.mp4", out[0].Name())
+	require.Equal(t, "t.mp4", out[1].Name())
+
+	// Yesterday's file ended at 00:00:36; a window after that stays on today.
+	later := idx.SegmentsInWindow("cam1", midnight.Add(40*time.Second), 20*time.Second)
+	require.Len(t, later, 1)
+	require.Equal(t, "t.mp4", later[0].Name())
+}
+
 func TestIndexSetFMP4Meta(t *testing.T) {
 	idx := NewIndex()
 	base := time.Unix(1000, 0).UTC()

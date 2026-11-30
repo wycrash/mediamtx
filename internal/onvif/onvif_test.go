@@ -409,6 +409,83 @@ func (c *slowUnsubCamera) Subscribe(context.Context, string, string, string, str
 	return &c.sub, nil
 }
 
+// flakySubCamera mimics onvif-go SubscribeEvents: each Subscribe parks a
+// goroutine on ctx.Done(), then ends the stream so the session reconnects.
+type flakySubCamera struct {
+	mu       sync.Mutex
+	watchers int
+	subs     int
+}
+
+func (c *flakySubCamera) Discover(context.Context, time.Duration, string) ([]Found, error) {
+	return nil, nil
+}
+
+func (c *flakySubCamera) Probe(context.Context, string, string, string) (ProbeResult, error) {
+	return ProbeResult{}, errors.New("not used")
+}
+
+func (c *flakySubCamera) Subscribe(ctx context.Context, _, _, _, _ string, _ SubscribeOpts, _ func(Message)) (Subscription, error) {
+	c.mu.Lock()
+	c.subs++
+	c.watchers++
+	c.mu.Unlock()
+
+	sub := &holdSub{done: make(chan struct{})}
+	go func() {
+		<-ctx.Done()
+		c.mu.Lock()
+		c.watchers--
+		c.mu.Unlock()
+	}()
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		_ = sub.Unsubscribe(context.Background())
+	}()
+	return sub, nil
+}
+
+func (c *flakySubCamera) liveWatchers() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.watchers
+}
+
+func (c *flakySubCamera) subscribeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.subs
+}
+
+func TestReconnectReleasesSubscribeWatchers(t *testing.T) {
+	cam := &flakySubCamera{}
+	svc := &Service{Camera: cam}
+	svc.Start(&conf.Conf{
+		OnvifReconnectPause: conf.Duration(10 * time.Millisecond),
+		Paths: map[string]*conf.Path{
+			"cam": {
+				Enabled:      true,
+				OnvifAddress: "http://10.0.0.5/onvif/device_service",
+				OnvifEvents:  true,
+			},
+		},
+	})
+	defer svc.Close()
+
+	require.Eventually(t, func() bool {
+		return cam.subscribeCount() >= 5
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.Eventually(t, func() bool {
+		w := cam.liveWatchers()
+		return w >= 1 && w <= 2
+	}, time.Second, 5*time.Millisecond)
+
+	require.LessOrEqual(t, cam.liveWatchers(), 2,
+		"reconnect left Subscribe ctx watchers alive: %d after %d subscribes",
+		cam.liveWatchers(), cam.subscribeCount())
+}
+
 func TestReloadDoesNotWaitForUnsubscribe(t *testing.T) {
 	cam := &slowUnsubCamera{
 		sub: slowUnsub{

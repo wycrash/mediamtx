@@ -3,13 +3,20 @@ openapi: 3.0.0
 info:
   version: 1.0.0
   title: MediaMTX API
-  description: API of MediaMTX, a server and proxy that supports various protocols.
+  description: |
+    API of MediaMTX, a server and proxy that supports various protocols.
+
+    Control API endpoints are under `/v3` on `apiAddress` (default `:9997`).
+    Compat API (DVR) endpoints are under `/{path}/...` on `compatAPIAddress`
+    (default `:8877`) and are tagged Compat API; each of those operations
+    overrides the server URL.
   license:
     name: MIT
     url: https://opensource.org/licenses/MIT
 
 servers:
   - url: http://localhost:9997
+    description: Control API (apiAddress).
 
 security: []
 
@@ -299,6 +306,172 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/OnvifEvent"
+
+    CompatRecordingRange:
+      type: object
+      properties:
+        from:
+          type: integer
+          format: int64
+          description: Range start, unix seconds.
+        duration:
+          type: integer
+          format: int64
+          description: Range length in seconds.
+
+    CompatRecordingStatus:
+      type: object
+      properties:
+        stream:
+          type: string
+          description: Path name.
+        ranges:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompatRecordingRange"
+
+    CompatDVRRange:
+      type: object
+      properties:
+        duration:
+          type: integer
+          format: int64
+        from:
+          type: integer
+          format: int64
+          description: Range start, unix seconds.
+        opened_at:
+          type: integer
+          format: int64
+        closed_at:
+          type: integer
+          format: int64
+
+    CompatRangesTiming:
+      type: object
+      properties:
+        select:
+          type: integer
+        sort:
+          type: integer
+        filter:
+          type: integer
+        limit:
+          type: integer
+
+    CompatRangesJSON:
+      type: object
+      properties:
+        estimated_count:
+          type: integer
+        timing:
+          $ref: "#/components/schemas/CompatRangesTiming"
+        ranges:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompatDVRRange"
+
+    CompatInfoTrack:
+      type: object
+      properties:
+        profile:
+          type: string
+        level:
+          type: string
+        width:
+          type: integer
+        height:
+          type: integer
+        codec:
+          type: string
+        track_id:
+          type: string
+        content:
+          type: string
+          description: video or audio.
+        channels:
+          type: integer
+        sample_rate:
+          type: integer
+
+    CompatInfoMediaInfo:
+      type: object
+      properties:
+        tracks:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompatInfoTrack"
+        flow_type:
+          type: string
+        stream_id:
+          type: integer
+
+    CompatInfoDVR:
+      type: object
+      properties:
+        depth:
+          type: integer
+          format: int64
+        duration:
+          type: integer
+          format: int64
+        from:
+          type: integer
+          format: int64
+        ranges:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompatRecordingRange"
+
+    CompatInfoStats:
+      type: object
+      properties:
+        status:
+          type: string
+          description: waiting or running.
+        media_info:
+          $ref: "#/components/schemas/CompatInfoMediaInfo"
+        dvr_info:
+          $ref: "#/components/schemas/CompatInfoDVR"
+
+    CompatInfoJSON:
+      type: object
+      properties:
+        name:
+          type: string
+        stats:
+          $ref: "#/components/schemas/CompatInfoStats"
+
+  parameters:
+    CompatPathName:
+      name: path
+      in: path
+      required: true
+      description: Path name. A name may contain slashes.
+      schema:
+        type: string
+    CompatAuthToken:
+      name: token
+      in: query
+      description: Optional authentication token.
+      schema:
+        type: string
+    CompatArchiveStart:
+      name: start
+      in: path
+      required: true
+      description: Window start as unix seconds (or milliseconds).
+      schema:
+        type: integer
+        format: int64
+    CompatArchiveDuration:
+      name: duration
+      in: path
+      required: true
+      description: Window length in seconds (clamped to 24h).
+      schema:
+        type: integer
+        format: int64
 
 paths:
   /v3/info:
@@ -1024,10 +1197,160 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /{path}/info.json:
+    get:
+      operationId: compatInfo
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns stream and DVR info for a path.
+      description: Served by the Compat API, not by port 9997.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: the request was successful.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompatInfoJSON"
+        "400":
+          description: invalid path.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/recording_status.json:
+    get:
+      operationId: compatRecordingStatus
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns contiguous DVR ranges for a path.
+      description: Served by the Compat API, not by port 9997.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: the request was successful.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CompatRecordingStatus"
+        "400":
+          description: invalid path.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/ranges.json:
+    get:
+      operationId: compatRanges
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns filterable DVR ranges for a path.
+      description: |
+        Served by the Compat API, not by port 9997.
+        Time bounds are unix seconds or milliseconds.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
+        - name: opened_at_gte
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: opened_at_gt
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: opened_at_lte
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: opened_at_lt
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: closed_at_gte
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: closed_at_gt
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: closed_at_lte
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: closed_at_lt
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: resolution
+          in: query
+          description: Merge neighbouring ranges when the gap is at most this many seconds.
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: the request was successful.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompatRangesJSON"
+        "400":
+          description: invalid path.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /{path}/events.json:
     get:
       operationId: onvifEvents
-      tags: [ONVIF]
+      tags: [Compat API, ONVIF]
       servers:
         - url: http://localhost:8877
           description: Compat API address (compatAPIAddress).
@@ -1038,12 +1361,8 @@ paths:
         sort orders by the event start. desc is newest first and is the default.
         limit is applied after sorting, so the default keeps the newest events.
       parameters:
-        - name: path
-          in: path
-          required: true
-          description: Path name. A name may contain slashes.
-          schema:
-            type: string
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
         - name: opened_at_gte
           in: query
           description: Include events at or after this unix time.
@@ -1095,6 +1414,567 @@ paths:
                 $ref: "#/components/schemas/Error"
         "500":
           description: server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/index-{start}-{duration}.m3u8:
+    get:
+      operationId: compatArchivePlaylist
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns an archive HLS playlist for a time window.
+      description: |
+        Served by the Compat API. Aliases with the same start/duration:
+        `archive-{start}-{duration}.m3u8`, `mono-{start}-{duration}.m3u8`,
+        and the `.fmp4.m3u8` variants.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatArchiveStart"
+        - $ref: "#/components/parameters/CompatArchiveDuration"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: HLS playlist.
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+        "400":
+          description: invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no segments in the requested window.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/timeshift_abs-{start}.m3u8:
+    get:
+      operationId: compatTimeshiftAbs
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns an archive HLS playlist from start until now.
+      description: |
+        Served by the Compat API. Alias `mono-timeshift_abs-{start}.m3u8`
+        and `.fmp4.m3u8` variants.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatArchiveStart"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: HLS playlist.
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+        "400":
+          description: invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no segments in the requested window.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/timeshift_rel-{ago}.m3u8:
+    get:
+      operationId: compatTimeshiftRel
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns a delayed-live HLS playlist.
+      description: |
+        Edge is approximately now minus ago seconds. Served by the Compat API.
+        Alias `mono-timeshift_rel-{ago}.m3u8` and `.fmp4.m3u8` variants.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - name: ago
+          in: path
+          required: true
+          description: Delay behind live edge, in seconds.
+          schema:
+            type: integer
+            format: int64
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: HLS playlist.
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+        "400":
+          description: invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no segments in the requested window.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/archive-{start}-{duration}.mp4:
+    get:
+      operationId: compatArchiveMP4
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: downloads an archive window as MP4.
+      description: Served by the Compat API when recordings are fMP4 segments.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatArchiveStart"
+        - $ref: "#/components/parameters/CompatArchiveDuration"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: progressive or fragmented MP4.
+          content:
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no segments in the requested window.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/timelapse-{start}-{duration}.mp4:
+    get:
+      operationId: compatTimelapseMP4
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: builds a keyframe timelapse MP4 for a time window.
+      description: |
+        Served by the Compat API. Samples one video keyframe every `interval`
+        seconds of archive time and remuxes them into a progressive MP4 played
+        at `fps`. No ffmpeg / no re-encode. HEAD is supported.
+        Speed is approximately interval × fps.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatArchiveStart"
+        - $ref: "#/components/parameters/CompatArchiveDuration"
+        - $ref: "#/components/parameters/CompatAuthToken"
+        - name: interval
+          in: query
+          description: Seconds of archive time between sampled keyframes. Default 1. Minimum 1.
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: fps
+          in: query
+          description: Output playback frame rate. Default 25. Range 1..60.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 60
+            default: 25
+      responses:
+        "200":
+          description: progressive MP4 with keyframes only.
+          content:
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: invalid parameters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no keyframes in the requested window.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    head:
+      operationId: compatTimelapseMP4Head
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: headers for a keyframe timelapse MP4.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatArchiveStart"
+        - $ref: "#/components/parameters/CompatArchiveDuration"
+        - $ref: "#/components/parameters/CompatAuthToken"
+        - name: interval
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: fps
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 60
+            default: 25
+      responses:
+        "200":
+          description: headers only.
+        "400":
+          description: invalid parameters.
+        "401":
+          description: authentication failed.
+
+  /{path}/preview.mp4:
+    get:
+      operationId: compatLatestPreview
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns a one-frame preview MP4 from the latest segment.
+      description: |
+        Native remux of one keyframe, no ffmpeg. Aliases `preview.jpeg` and
+        `preview.jpg` return the same MP4 body.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: one-frame progressive MP4.
+          content:
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no keyframe available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/{unix}-preview.mp4:
+    get:
+      operationId: compatUnixPreview
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns a one-frame preview MP4 at a unix timestamp.
+      description: |
+        Native remux of one keyframe, no ffmpeg. unix may be seconds or milliseconds.
+        fMP4 uses the last IDR at or before the time; mpegts uses the first IDR of the segment file.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - name: unix
+          in: path
+          required: true
+          description: Unix timestamp in seconds or milliseconds.
+          schema:
+            type: integer
+            format: int64
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: one-frame progressive MP4.
+          content:
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no keyframe available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/{year}/{month}/{day}/{hour}/{minute}/{second}.mp4:
+    get:
+      operationId: compatCivilPreview
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: returns a one-frame preview MP4 at a civil time.
+      description: |
+        Same as unix preview. Alias `{year}/{month}/{day}/{hour}/{minute}/{second}-preview.mp4`.
+        Civil time is interpreted with compatAPITimeOffsetMinutes.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - name: year
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: month
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: day
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: hour
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: minute
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: second
+          in: path
+          required: true
+          schema:
+            type: integer
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: one-frame progressive MP4.
+          content:
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: no keyframe available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/embed.html:
+    get:
+      operationId: compatEmbed
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: serves the DVR player page for a path.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
+        - name: dvr
+          in: query
+          schema:
+            type: string
+        - name: autoplay
+          in: query
+          schema:
+            type: string
+        - name: proto
+          in: query
+          description: Preferred playback protocol hint for the player.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: HTML page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          description: invalid path.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: player assets are not embedded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/video.m3u8:
+    get:
+      operationId: compatLivePlaylist
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: live HLS playlist alias.
+      description: |
+        Proxied to the HLS server. Aliases include `index.m3u8`, `index.ll.m3u8`,
+        and `video.fmp4.m3u8`. Other `/{path}/...` requests that are not Compat
+        DVR routes are also proxied to live HLS.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      responses:
+        "200":
+          description: live HLS playlist.
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: path or live muxer not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /{path}/whep:
+    post:
+      operationId: compatWHEP
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: WebRTC WHEP signaling proxied on the Compat API port.
+      description: |
+        Same WHEP endpoint as the WebRTC server, also available under Compat API
+        when both are enabled. Session follow-up paths are `/{path}/whep/{id}`.
+      parameters:
+        - $ref: "#/components/parameters/CompatPathName"
+        - $ref: "#/components/parameters/CompatAuthToken"
+      requestBody:
+        required: true
+        content:
+          application/sdp:
+            schema:
+              type: string
+      responses:
+        "201":
+          description: WHEP session created.
+          content:
+            application/sdp:
+              schema:
+                type: string
+        "401":
+          description: authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: path or WebRTC handler unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /lib/dvrplayer/{asset}:
+    get:
+      operationId: compatDvrPlayerAsset
+      tags: [Compat API]
+      servers:
+        - url: http://localhost:8877
+          description: Compat API address (compatAPIAddress).
+      summary: serves DVR player static assets.
+      parameters:
+        - name: asset
+          in: path
+          required: true
+          description: Asset path under lib/dvrplayer.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: static asset.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: asset not found.
           content:
             application/json:
               schema:

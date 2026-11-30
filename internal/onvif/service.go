@@ -615,13 +615,27 @@ func (s *session) run(cam Camera, parent logger.Writer, pool *externalcmd.Pool) 
 	}
 }
 
+// cancelSub cancels the per-subscription context when Unsubscribe runs.
+// onvif-go SubscribeEvents parks a goroutine on the caller's ctx.Done();
+// reusing the long-lived session context across reconnects would leak those.
+type cancelSub struct {
+	Subscription
+	cancel context.CancelFunc
+}
+
+func (s cancelSub) Unsubscribe(ctx context.Context) error {
+	defer s.cancel()
+	return s.Subscription.Unsubscribe(ctx)
+}
+
 func (s *session) subscribe(cam Camera, wireFilter string) (Subscription, chan Message, error) {
 	qSize := s.spec.queue
 	if qSize < 1 {
 		qSize = 1
 	}
 	q := make(chan Message, qSize)
-	sub, err := cam.Subscribe(s.ctx, s.spec.address, s.spec.user, s.spec.pass, wireFilter, s.spec.opts, func(msg Message) {
+	subCtx, cancel := context.WithCancel(s.ctx)
+	sub, err := cam.Subscribe(subCtx, s.spec.address, s.spec.user, s.spec.pass, wireFilter, s.spec.opts, func(msg Message) {
 		if s.debug != nil && s.debug.Load() {
 			logOnvif(s.parent, logger.Info, s.spec.name, "packet %s", formatPacket(msg))
 		}
@@ -635,9 +649,10 @@ func (s *session) subscribe(cam Camera, wireFilter string) (Subscription, chan M
 		}
 	})
 	if err != nil {
+		cancel()
 		return nil, nil, err
 	}
-	return sub, q, nil
+	return cancelSub{Subscription: sub, cancel: cancel}, q, nil
 }
 
 func (s *session) pump(sub Subscription, q chan Message, edge *Edge, parent logger.Writer, pool *externalcmd.Pool) {
