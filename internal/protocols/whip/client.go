@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluenviron/mediacommon/v2/pkg/limitedreader"
 	"github.com/pion/sdp/v3"
 	pwebrtc "github.com/pion/webrtc/v4"
 
@@ -82,6 +83,7 @@ type Client struct {
 	HTTPClient           *http.Client
 	BearerToken          string
 	UDPReadBufferSize    uint
+	UDPWriteBufferSize   uint
 	SupportsIPv6         bool
 	STUNGatherTimeout    time.Duration
 	HandshakeTimeout     time.Duration
@@ -110,7 +112,10 @@ func (c *Client) Initialize(ctx context.Context) error {
 	}
 
 	c.pc = &webrtc.PeerConnection{
-		Net:                  &webrtc.Net{UDPReadBufferSize: int(c.UDPReadBufferSize)},
+		Net: &webrtc.Net{
+			UDPReadBufferSize:  int(c.UDPReadBufferSize),
+			UDPWriteBufferSize: int(c.UDPWriteBufferSize),
+		},
 		LocalRandomUDP:       true,
 		SupportsIPv6:         c.SupportsIPv6,
 		ICEServers:           iceServers,
@@ -135,7 +140,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		c.pc.Close()
-		<-initializeRes
+		<-initializeRes //nolint:errcheck
 		return fmt.Errorf("terminated")
 
 	case err = <-initializeRes:
@@ -303,7 +308,12 @@ func (c *Client) optionsICEServers(
 		}
 	}
 
-	return LinkHeaderUnmarshal(res.Header["Link"])
+	var lh LinkHeader
+	err = lh.Unmarshal(res.Header["Link"])
+	if err != nil {
+		return nil, err
+	}
+	return []pwebrtc.ICEServer(lh), nil
 }
 
 type whipPostOfferResponse struct {
@@ -352,7 +362,7 @@ func (c *Client) postOffer(
 		}
 	}
 
-	sdp, err := io.ReadAll(&customLimitReader{res.Body, maxInboundSDPSize})
+	sdp, err := io.ReadAll(&limitedreader.Reader{R: res.Body, N: maxInboundSDPSize})
 	if err != nil {
 		return nil, err
 	}

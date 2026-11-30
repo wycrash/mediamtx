@@ -28,6 +28,8 @@ func startWHIPServer(
 	t *testing.T,
 	expectedBearerToken string,
 ) (string, <-chan struct{}, <-chan error) {
+	t.Helper()
+
 	pc := &mtxwebrtc.PeerConnection{
 		LocalRandomUDP:    true,
 		IPsFromInterfaces: true,
@@ -135,7 +137,7 @@ func TestDest(t *testing.T) {
 	strm := &stream.Stream{
 		OrigDesc:          desc,
 		WriteQueueSize:    512,
-		RTPMaxPayloadSize: 1450,
+		UDPMaxPayloadSize: 1462,
 		Parent:            test.NilLogger,
 	}
 	require.NoError(t, strm.Initialize())

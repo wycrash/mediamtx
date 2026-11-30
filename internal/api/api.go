@@ -2,6 +2,8 @@
 package api //nolint:revive
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/bluenviron/mediamtx/internal/auth"
 	"github.com/bluenviron/mediamtx/internal/conf"
@@ -52,19 +55,27 @@ func paramName(ctx *gin.Context) (string, bool) {
 }
 
 type apiAuthManager interface {
-	Authenticate(req *auth.Request) (string, *auth.Error)
+	Authenticate(req *auth.Request) (*auth.Result, *auth.Error)
 	RefreshJWTJWKS()
 }
 
 type apiParent interface {
 	logger.Writer
+	OnFatalError(context.Context, error)
 	APIConfigSnapshot() *conf.Conf
-	APIConfigGlobalPatch(conf.OptionalGlobal) error
-	APIConfigPathDefaultsPatch(conf.OptionalPath) error
-	APIConfigPathsAdd(string, conf.OptionalPath) error
-	APIConfigPathsPatch(string, conf.OptionalPath) error
-	APIConfigPathsReplace(string, conf.OptionalPath) error
-	APIConfigPathsDelete(string) error
+	APIConfigUnredactedSnapshot() *conf.Conf
+	APIConfigRedactedSnapshot() *conf.Conf
+	APIConfigGlobalPatch(context.Context, conf.OptionalGlobal) error
+	APIConfigPathDefaultsPatch(context.Context, conf.OptionalPath) error
+	APIConfigPathsAdd(context.Context, string, conf.OptionalPath) error
+	APIConfigPathsPatch(context.Context, string, conf.OptionalPath) error
+	APIConfigPathsReplace(context.Context, string, conf.OptionalPath) error
+	APIConfigPathsDelete(context.Context, string) error
+	APIConfigInternalUsersSnapshot() ([]defs.APIInternalUser, error)
+	APIConfigInternalUsersAdd(context.Context, conf.AuthInternalUser) (uuid.UUID, error)
+	APIConfigInternalUsersPatch(context.Context, uuid.UUID, conf.OptionalAuthInternalUser) error
+	APIConfigInternalUsersReplace(context.Context, uuid.UUID, conf.AuthInternalUser) error
+	APIConfigInternalUsersDelete(context.Context, uuid.UUID) error
 	APIRestart()
 	APIUpgradeCheck() (*defs.APIUpgrade, error)
 	APIUpgrade() (*defs.APIUpgrade, error)
@@ -106,10 +117,14 @@ type API struct {
 
 	httpServer *httpp.Server
 	mutex      sync.RWMutex
+	ctx        context.Context
+	ctxCancel  func()
 }
 
 // Initialize initializes API.
 func (a *API) Initialize() error {
+	a.ctx, a.ctxCancel = context.WithCancel(context.Background())
+
 	router := gin.New()
 	router.SetTrustedProxies(a.TrustedProxies.ToTrustedProxies()) //nolint:errcheck
 	router.Use(a.middlewarePreflightRequests)
@@ -136,6 +151,13 @@ func (a *API) Initialize() error {
 	group.GET("/config/pathdefaults/get", a.onConfigPathDefaultsGet)
 	group.PATCH("/config/pathdefaults/patch", a.onConfigPathDefaultsPatch)
 
+	group.GET("/config/internal-users/list", a.onConfigInternalUsersList)
+	group.GET("/config/internal-users/get/:id", a.onConfigInternalUsersGet)
+	group.POST("/config/internal-users/add", a.onConfigInternalUsersAdd)
+	group.PATCH("/config/internal-users/patch/:id", a.onConfigInternalUsersPatch)
+	group.POST("/config/internal-users/replace/:id", a.onConfigInternalUsersReplace)
+	group.DELETE("/config/internal-users/delete/:id", a.onConfigInternalUsersDelete)
+
 	group.GET("/config/paths/list", a.onConfigPathsList)
 	group.GET("/config/paths/get/*name", a.onConfigPathsGet)
 	group.POST("/config/paths/add/*name", a.onConfigPathsAdd)
@@ -152,6 +174,8 @@ func (a *API) Initialize() error {
 
 	group.GET("/paths/list", a.onPathsList)
 	group.GET("/paths/get/*name", a.onPathsGet)
+	group.GET("/paths/readers/list", a.onPathReadersList)
+	group.GET("/paths/readers/get", a.onPathReadersGet)
 	group.GET("/paths/forward-dests/list", a.onForwardDestsList)
 	group.GET("/paths/forward-dests/get", a.onForwardDestsGet)
 	group.GET("/paths/static-sources/get/*name", a.onStaticSourcesGet)
@@ -185,6 +209,7 @@ func (a *API) Initialize() error {
 	if !interfaceIsEmpty(a.RTSPServer) {
 		group.GET("/rtsp/conns/list", a.onRTSPConnsList)
 		group.GET("/rtsp/conns/get/:id", a.onRTSPConnsGet)
+		group.POST("/rtsp/conns/kick/:id", a.onRTSPConnsKick)
 		group.GET("/rtsp/sessions/list", a.onRTSPSessionsList)
 		group.GET("/rtsp/sessions/get/:id", a.onRTSPSessionsGet)
 		group.POST("/rtsp/sessions/kick/:id", a.onRTSPSessionsKick)
@@ -200,6 +225,7 @@ func (a *API) Initialize() error {
 	if !interfaceIsEmpty(a.RTSPSServer) {
 		group.GET("/rtsps/conns/list", a.onRTSPSConnsList)
 		group.GET("/rtsps/conns/get/:id", a.onRTSPSConnsGet)
+		group.POST("/rtsps/conns/kick/:id", a.onRTSPSConnsKick)
 		group.GET("/rtsps/sessions/list", a.onRTSPSSessionsList)
 		group.GET("/rtsps/sessions/get/:id", a.onRTSPSSessionsGet)
 		group.POST("/rtsps/sessions/kick/:id", a.onRTSPSSessionsKick)
@@ -288,9 +314,11 @@ func (a *API) Initialize() error {
 		ServerKey:         a.ServerKey,
 		Handler:           router,
 		Parent:            a,
+		OnListenError:     a.onListenError,
 	}
 	err := a.httpServer.Initialize()
 	if err != nil {
+		a.ctxCancel()
 		return err
 	}
 
@@ -309,9 +337,16 @@ func (a *API) Initialize() error {
 func (a *API) Close() {
 	a.Log(logger.Info, "closing")
 
+	a.ctxCancel()
+
 	a.httpServer.Close()
 
 	a.Log(logger.Debug, "closed")
+}
+
+func (a *API) onListenError(ctx context.Context, err error) {
+	a.Log(logger.Error, "%s", err)
+	a.Parent.OnFatalError(ctx, err)
 }
 
 // Log implements logger.Writer.
@@ -332,6 +367,17 @@ func (a *API) writeError(ctx *gin.Context, status int, err error) {
 		Status: defs.APIErrorStatusError,
 		Error:  err.Error(),
 	})
+}
+
+func (a *API) writeConfigWriteError(ctx *gin.Context, err error) {
+	switch {
+	case errors.Is(err, context.Canceled):
+		a.writeError(ctx, http.StatusServiceUnavailable, fmt.Errorf("API is closing, retry"))
+	case errors.Is(err, conf.ErrPathNotFound):
+		a.writeError(ctx, http.StatusNotFound, err)
+	default:
+		a.writeError(ctx, http.StatusBadRequest, err)
+	}
 }
 
 func (a *API) writeErrorNoLog(ctx *gin.Context, status int, err error) {
@@ -364,10 +410,13 @@ func (a *API) middlewareAuth(ctx *gin.Context) {
 		return
 	}
 
+	creds := &auth.Credentials{}
+	creds.FromHTTP(ctx.Request)
+
 	req := &auth.Request{
 		Action:               conf.AuthActionAPI,
 		Query:                ctx.Request.URL.RawQuery,
-		Credentials:          httpp.Credentials(ctx.Request),
+		Credentials:          creds,
 		IP:                   net.ParseIP(ctx.ClientIP()),
 		EnableAskCredentials: true,
 	}

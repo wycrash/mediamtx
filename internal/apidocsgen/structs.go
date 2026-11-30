@@ -75,12 +75,28 @@ var structs = []struct {
 		typ:          reflect.TypeOf(defs.APIInfo{}),
 	},
 	{
+		externalName: "InternalUser",
+		typ:          reflect.TypeOf(defs.APIInternalUser{}),
+	},
+	{
+		externalName: "InternalUserAddRes",
+		typ:          reflect.TypeOf(defs.APIInternalUserAddRes{}),
+	},
+	{
+		externalName: "InternalUserList",
+		typ:          reflect.TypeOf(defs.APIInternalUserList{}),
+	},
+	{
 		externalName: "LogEntry",
 		typ:          reflect.TypeOf(defs.APILogEntry{}),
 	},
 	{
 		externalName: "LogList",
 		typ:          reflect.TypeOf(defs.APILogList{}),
+	},
+	{
+		externalName: "OptionalAuthInternalUser",
+		typ:          reflect.TypeOf(conf.OptionalAuthInternalUser{}),
 	},
 	{
 		externalName: "MoQSession",
@@ -121,6 +137,10 @@ var structs = []struct {
 	{
 		externalName: "PathReader",
 		typ:          reflect.TypeOf(defs.APIPathReader{}),
+	},
+	{
+		externalName: "PathReaderList",
+		typ:          reflect.TypeOf(defs.APIPathReaderList{}),
 	},
 	{
 		externalName: "PathSource",

@@ -1,6 +1,7 @@
-package recordstore
+package recordstore_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bluenviron/mediamtx/internal/conf"
+	"github.com/bluenviron/mediamtx/internal/recordstore"
 )
 
 func TestFindAllPathsWithSegments(t *testing.T) {
@@ -27,7 +29,7 @@ func TestFindAllPathsWithSegments(t *testing.T) {
 	err = os.WriteFile(filepath.Join(dir, "path2", "2015-07-19_22-15-25-000427.mp4"), []byte{1}, 0o644)
 	require.NoError(t, err)
 
-	paths := FindAllPathsWithSegments(map[string]*conf.Path{
+	paths := recordstore.FindAllPathsWithSegments(map[string]*conf.Path{
 		"~^.*$": {
 			Name:         "~^.*$",
 			Regexp:       regexp.MustCompile("^.*$"),
@@ -49,7 +51,7 @@ func TestFindAllPathsWithSegmentsInvalidPath(t *testing.T) {
 	err := os.WriteFile(filepath.Join(dir, "_2015-05-19_22-15-25-000427.mp4"), []byte{1}, 0o644)
 	require.NoError(t, err)
 
-	paths := FindAllPathsWithSegments(map[string]*conf.Path{
+	paths := recordstore.FindAllPathsWithSegments(map[string]*conf.Path{
 		"~^.*$": {
 			Name:         "~^.*$",
 			Regexp:       regexp.MustCompile("^.*$"),
@@ -95,7 +97,8 @@ func TestFindSegments(t *testing.T) {
 				start = new(time.Date(2014, 5, 19, 22, 18, 25, 427000, time.Local))
 			}
 
-			segments, err := FindSegments(
+			segments, err := recordstore.FindSegments(
+				context.Background(),
 				&conf.Path{
 					Name:         "~^.*$",
 					Regexp:       regexp.MustCompile("^.*$"),
@@ -110,7 +113,7 @@ func TestFindSegments(t *testing.T) {
 
 			switch ca {
 			case "no filtering", "start before first":
-				require.Equal(t, []*Segment{
+				require.Equal(t, []*recordstore.Segment{
 					{
 						Fpath: filepath.Join(dir, "path1", "2015-05-19_22-15-25-000427.mp4"),
 						Start: time.Date(2015, 5, 19, 22, 15, 25, 427000, time.Local),
@@ -122,7 +125,7 @@ func TestFindSegments(t *testing.T) {
 				}, segments)
 
 			case "filtering":
-				require.Equal(t, []*Segment{
+				require.Equal(t, []*recordstore.Segment{
 					{
 						Fpath: filepath.Join(dir, "path1", "2015-05-19_22-15-25-000427.mp4"),
 						Start: time.Date(2015, 5, 19, 22, 15, 25, 427000, time.Local),
@@ -141,7 +144,8 @@ func TestFindSegmentsStorageDisks(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(d1, "cam1", "2015-05-19_22-15-25-000427.mp4"), []byte{1}, 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(d2, "cam1", "2016-05-19_22-15-25-000427.mp4"), []byte{1}, 0o644))
 
-	segments, err := FindSegments(
+	segments, err := recordstore.FindSegments(
+		context.Background(),
 		&conf.Path{
 			Name:         "cam1",
 			RecordPath:   "%path/%Y-%m-%d_%H-%M-%S-%f",
@@ -153,7 +157,7 @@ func TestFindSegmentsStorageDisks(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, []*Segment{
+	require.Equal(t, []*recordstore.Segment{
 		{
 			Fpath: filepath.Join(d1, "cam1", "2015-05-19_22-15-25-000427.mp4"),
 			Start: time.Date(2015, 5, 19, 22, 15, 25, 427000, time.Local),
@@ -163,4 +167,31 @@ func TestFindSegmentsStorageDisks(t *testing.T) {
 			Start: time.Date(2016, 5, 19, 22, 15, 25, 427000, time.Local),
 		},
 	}, segments)
+}
+
+func TestFindSegmentsCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+
+	err := os.Mkdir(filepath.Join(dir, "path1"), 0o755)
+	require.NoError(t, err)
+
+	err = os.WriteFile(filepath.Join(dir, "path1", "2015-05-19_22-15-25-000427.mp4"), []byte{1}, 0o644)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = recordstore.FindSegments(
+		ctx,
+		&conf.Path{
+			Name:         "~^.*$",
+			Regexp:       regexp.MustCompile("^.*$"),
+			RecordPath:   filepath.Join(dir, "%path/%Y-%m-%d_%H-%M-%S-%f"),
+			RecordFormat: conf.RecordFormatFMP4,
+		},
+		"path1",
+		nil,
+		nil,
+	)
+	require.ErrorIs(t, err, context.Canceled)
 }

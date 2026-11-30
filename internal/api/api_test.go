@@ -1,7 +1,8 @@
-package api //nolint:revive
+package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/auth"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
@@ -22,9 +25,41 @@ import (
 type testParent struct {
 	log            func(_ logger.Level, _ string, _ ...any)
 	conf           *conf.Conf
+	ids            []uuid.UUID
 	onRestart      func()
 	onUpgradeCheck func() (*defs.APIUpgrade, error)
 	onUpgrade      func() (*defs.APIUpgrade, error)
+}
+
+func TestMediaIdentityJSON(t *testing.T) {
+	expiresAt := time.Date(2026, time.October, 20, 12, 0, 0, 0, time.UTC)
+	for _, ca := range []struct {
+		name string
+		make func(*time.Time) any
+	}{
+		{"rtsp", func(exp *time.Time) any { return defs.APIRTSPSession{User: "somebody", ExpiresAt: exp} }},
+		{"rtmp", func(exp *time.Time) any { return defs.APIRTMPConn{User: "somebody", ExpiresAt: exp} }},
+		{"srt", func(exp *time.Time) any { return defs.APISRTConn{User: "somebody", ExpiresAt: exp} }},
+		{"hls", func(exp *time.Time) any { return defs.APIHLSSession{User: "somebody", ExpiresAt: exp} }},
+		{"webrtc", func(exp *time.Time) any { return defs.APIWebRTCSession{User: "somebody", ExpiresAt: exp} }},
+		{"moq", func(exp *time.Time) any { return defs.APIMoQSession{User: "somebody", ExpiresAt: exp} }},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			for _, exp := range []*time.Time{nil, &expiresAt} {
+				byts, err := json.Marshal(ca.make(exp))
+				require.NoError(t, err)
+
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(byts, &fields))
+				require.JSONEq(t, `"somebody"`, string(fields["user"]))
+				if exp == nil {
+					require.Equal(t, `null`, string(fields["expiresAt"]))
+				} else {
+					require.JSONEq(t, `"2026-10-20T12:00:00Z"`, string(fields["expiresAt"]))
+				}
+			}
+		})
+	}
 }
 
 func (p *testParent) Log(l logger.Level, s string, a ...any) {
@@ -33,96 +68,203 @@ func (p *testParent) Log(l logger.Level, s string, a ...any) {
 	}
 }
 
-func (p *testParent) APIConfigSnapshot() *conf.Conf { return p.conf }
-func (p *testParent) APIConfigGlobalPatch(in conf.OptionalGlobal) error {
+func (p *testParent) OnFatalError(context.Context, error) {
+}
+
+func (p *testParent) APIConfigUnredactedSnapshot() *conf.Conf { return p.conf }
+
+func (p *testParent) APIConfigRedactedSnapshot() *conf.Conf { return p.conf }
+
+func (p *testParent) APIConfigGlobalPatch(_ context.Context, in conf.OptionalGlobal) error {
 	newConf := p.conf.Clone()
-	newConf.PatchGlobal(&in)
-	if err := newConf.Validate(nil); err != nil {
+
+	err := newConf.PatchGlobal(&in)
+	if err != nil {
 		return err
 	}
+
 	p.conf = newConf
 	return nil
 }
 
-func (p *testParent) APIConfigPathDefaultsPatch(in conf.OptionalPath) error {
+func (p *testParent) APIConfigPathDefaultsPatch(_ context.Context, in conf.OptionalPath) error {
 	newConf := p.conf.Clone()
-	newConf.PatchPathDefaults(&in)
-	if err := newConf.Validate(nil); err != nil {
+
+	err := newConf.PatchPathDefaults(&in)
+	if err != nil {
 		return err
 	}
+
 	p.conf = newConf
 	return nil
 }
 
-func (p *testParent) APIConfigPathsAdd(name string, in conf.OptionalPath) error {
+func (p *testParent) APIConfigPathsAdd(_ context.Context, name string, in conf.OptionalPath) error {
 	newConf := p.conf.Clone()
+
 	if err := newConf.AddPath(name, &in); err != nil {
 		return err
 	}
-	if err := newConf.Validate(nil); err != nil {
-		return err
-	}
+
 	p.conf = newConf
 	return nil
 }
 
-func (p *testParent) APIConfigPathsPatch(name string, in conf.OptionalPath) error {
+func (p *testParent) APIConfigPathsPatch(_ context.Context, name string, in conf.OptionalPath) error {
 	newConf := p.conf.Clone()
-	if err := newConf.PatchPath(name, &in); err != nil {
+
+	err := newConf.PatchPath(name, &in)
+	if err != nil {
 		return err
 	}
-	if err := newConf.Validate(nil); err != nil {
-		return err
-	}
+
 	p.conf = newConf
 	return nil
 }
 
-func (p *testParent) APIConfigPathsReplace(name string, in conf.OptionalPath) error {
+func (p *testParent) APIConfigPathsReplace(_ context.Context, name string, in conf.OptionalPath) error {
 	newConf := p.conf.Clone()
-	if err := newConf.ReplacePath(name, &in); err != nil {
+
+	err := newConf.ReplacePath(name, &in)
+	if err != nil {
 		return err
 	}
-	if err := newConf.Validate(nil); err != nil {
-		return err
-	}
+
 	p.conf = newConf
 	return nil
 }
 
-func (p *testParent) APIConfigPathsDelete(name string) error {
+func (p *testParent) APIConfigPathsDelete(_ context.Context, name string) error {
 	newConf := p.conf.Clone()
-	if err := newConf.RemovePath(name); err != nil {
+
+	err := newConf.RemovePath(name)
+	if err != nil {
 		return err
 	}
-	if err := newConf.Validate(nil); err != nil {
-		return err
-	}
+
 	p.conf = newConf
 	return nil
 }
 
-func (p testParent) APIRestart() {
+func (p *testParent) APIConfigSnapshot() *conf.Conf { return p.conf }
+
+func (p *testParent) APIRestart() {
 	if p.onRestart != nil {
 		p.onRestart()
 	}
 }
 
-func (p testParent) APIUpgradeCheck() (*defs.APIUpgrade, error) {
+func (p *testParent) APIUpgradeCheck() (*defs.APIUpgrade, error) {
 	if p.onUpgradeCheck != nil {
 		return p.onUpgradeCheck()
 	}
 	return &defs.APIUpgrade{}, nil
 }
 
-func (p testParent) APIUpgrade() (*defs.APIUpgrade, error) {
+func (p *testParent) APIUpgrade() (*defs.APIUpgrade, error) {
 	if p.onUpgrade != nil {
 		return p.onUpgrade()
 	}
 	return &defs.APIUpgrade{}, nil
 }
 
+func (p *testParent) APIConfigInternalUsersSnapshot() ([]defs.APIInternalUser, error) {
+	if p.conf.HasDeprecatedCredentials {
+		return nil, conf.ErrAuthInternalUserDeprecatedCredentials
+	}
+
+	if len(p.ids) != len(p.conf.AuthInternalUsers) {
+		p.ids = make([]uuid.UUID, len(p.conf.AuthInternalUsers))
+		for i := range p.ids {
+			p.ids[i] = uuid.New()
+		}
+	}
+	items := make([]defs.APIInternalUser, len(p.conf.AuthInternalUsers))
+	for i, user := range p.conf.AuthInternalUsers {
+		items[i] = defs.APIInternalUser{
+			ID:          p.ids[i],
+			Pos:         i + 1,
+			User:        user.User,
+			IPs:         user.IPs,
+			Permissions: user.Permissions,
+		}
+	}
+	return items, nil
+}
+
+func (p *testParent) APIConfigInternalUsersAdd(_ context.Context, user conf.AuthInternalUser) (uuid.UUID, error) {
+	c := p.conf.Clone()
+
+	err := c.AddInternalUser(&user)
+	if err != nil {
+		return uuid.Nil, err
+	}
+
+	id := uuid.New()
+	p.ids = append(p.ids, id)
+	p.conf = c
+	return id, nil
+}
+
+func (p *testParent) APIConfigInternalUsersPatch(
+	_ context.Context,
+	id uuid.UUID,
+	optional conf.OptionalAuthInternalUser,
+) error {
+	for i, existing := range p.ids {
+		if existing == id {
+			c := p.conf.Clone()
+
+			err := c.PatchInternalUser(i, &optional)
+			if err != nil {
+				return err
+			}
+
+			p.conf = c
+			return nil
+		}
+	}
+	return conf.ErrAuthInternalUserNotFound
+}
+
+func (p *testParent) APIConfigInternalUsersReplace(_ context.Context, id uuid.UUID, user conf.AuthInternalUser) error {
+	for i, existing := range p.ids {
+		if existing == id {
+			c := p.conf.Clone()
+
+			err := c.ReplaceInternalUser(i, &user)
+			if err != nil {
+				return err
+			}
+
+			p.conf = c
+			return nil
+		}
+	}
+	return conf.ErrAuthInternalUserNotFound
+}
+
+func (p *testParent) APIConfigInternalUsersDelete(_ context.Context, id uuid.UUID) error {
+	for i, existing := range p.ids {
+		if existing == id {
+			c := p.conf.Clone()
+
+			err := c.DeleteInternalUser(i)
+			if err != nil {
+				return err
+			}
+
+			p.ids = append(p.ids[:i], p.ids[i+1:]...)
+			p.conf = c
+			return nil
+		}
+	}
+	return conf.ErrAuthInternalUserNotFound
+}
+
 func tempConf(t *testing.T, cnt string) *conf.Conf {
+	t.Helper()
+
 	fi := test.CreateTempFile(t, []byte(cnt))
 
 	cnf, _, err := conf.Load(fi, nil, nil)
@@ -132,6 +274,8 @@ func tempConf(t *testing.T, cnt string) *conf.Conf {
 }
 
 func httpRequest(t *testing.T, hc *http.Client, method string, ur string, in any, out any) {
+	t.Helper()
+
 	buf := func() io.Reader {
 		if in == nil {
 			return nil
@@ -164,6 +308,8 @@ func httpRequest(t *testing.T, hc *http.Client, method string, ur string, in any
 }
 
 func checkError(t *testing.T, body io.Reader, msg string) {
+	t.Helper()
+
 	var raw map[string]any
 	err := json.NewDecoder(body).Decode(&raw)
 	require.NoError(t, err)
@@ -171,6 +317,8 @@ func checkError(t *testing.T, body io.Reader, msg string) {
 }
 
 func checkOK(t *testing.T, body io.Reader) {
+	t.Helper()
+
 	var raw map[string]any
 	err := json.NewDecoder(body).Decode(&raw)
 	require.NoError(t, err)
@@ -178,7 +326,7 @@ func checkOK(t *testing.T, body io.Reader) {
 }
 
 func TestPreflightRequest(t *testing.T) {
-	api := API{
+	a := api.API{
 		Address:      "localhost:9997",
 		AllowOrigins: []string{"*"},
 		ReadTimeout:  conf.Duration(10 * time.Second),
@@ -186,9 +334,9 @@ func TestPreflightRequest(t *testing.T) {
 		AuthManager:  test.NilAuthManager,
 		Parent:       &testParent{},
 	}
-	err := api.Initialize()
+	err := a.Initialize()
 	require.NoError(t, err)
-	defer api.Close()
+	defer a.Close()
 
 	tr := &http.Transport{}
 	defer tr.CloseIdleConnections()
@@ -216,7 +364,7 @@ func TestPreflightRequest(t *testing.T) {
 }
 
 func TestInfo(t *testing.T) {
-	api := API{
+	a := api.API{
 		Version:      "v1.2.3",
 		Started:      time.Date(2008, 11, 7, 11, 22, 0, 0, time.Local),
 		Address:      "localhost:9997",
@@ -225,9 +373,9 @@ func TestInfo(t *testing.T) {
 		AuthManager:  test.NilAuthManager,
 		Parent:       &testParent{},
 	}
-	err := api.Initialize()
+	err := a.Initialize()
 	require.NoError(t, err)
-	defer api.Close()
+	defer a.Close()
 
 	tr := &http.Transport{}
 	defer tr.CloseIdleConnections()
@@ -251,7 +399,7 @@ func (f fakeSystemMetrics) Snapshot() defs.APISystemMetrics {
 
 func TestSystemMetrics(t *testing.T) {
 	collected := time.Date(2026, 8, 31, 10, 0, 0, 0, time.UTC)
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -371,13 +519,13 @@ func TestSystemMetrics(t *testing.T) {
 func TestAuthJWKSRefresh(t *testing.T) {
 	ok := false
 
-	api := API{
+	a := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
 		AuthManager: &test.AuthManager{
-			AuthenticateImpl: func(_ *auth.Request) (string, *auth.Error) {
-				return "", nil
+			AuthenticateImpl: func(_ *auth.Request) (*auth.Result, *auth.Error) {
+				return &auth.Result{}, nil
 			},
 			RefreshJWTJWKSImpl: func() {
 				ok = true
@@ -385,9 +533,9 @@ func TestAuthJWKSRefresh(t *testing.T) {
 		},
 		Parent: &testParent{},
 	}
-	err := api.Initialize()
+	err := a.Initialize()
 	require.NoError(t, err)
-	defer api.Close()
+	defer a.Close()
 
 	tr := &http.Transport{}
 	defer tr.CloseIdleConnections()
@@ -402,23 +550,23 @@ func TestAuthJWKSRefresh(t *testing.T) {
 }
 
 func TestAuthError(t *testing.T) {
-	api := API{
+	a := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
 		AuthManager: &test.AuthManager{
-			AuthenticateImpl: func(req *auth.Request) (string, *auth.Error) {
+			AuthenticateImpl: func(req *auth.Request) (*auth.Result, *auth.Error) {
 				if req.Credentials.User == "" {
-					return "", &auth.Error{AskCredentials: true, Wrapped: fmt.Errorf("auth error")}
+					return nil, &auth.Error{AskCredentials: true, Wrapped: fmt.Errorf("auth error")}
 				}
-				return "", &auth.Error{Wrapped: fmt.Errorf("auth error")}
+				return nil, &auth.Error{Wrapped: fmt.Errorf("auth error")}
 			},
 		},
 		Parent: &testParent{},
 	}
-	err := api.Initialize()
+	err := a.Initialize()
 	require.NoError(t, err)
-	defer api.Close()
+	defer a.Close()
 
 	tr := &http.Transport{}
 	defer tr.CloseIdleConnections()

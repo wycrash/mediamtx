@@ -16,6 +16,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/packetdumper"
 	"github.com/bluenviron/mediamtx/internal/protocols/hls"
+	"github.com/bluenviron/mediamtx/internal/protocols/httpp"
 	ptls "github.com/bluenviron/mediamtx/internal/protocols/tls"
 	"github.com/bluenviron/mediamtx/internal/stream"
 )
@@ -45,6 +46,13 @@ func (*Source) Info() defs.StaticSourceInfo {
 
 // Run implements StaticSource.
 func (s *Source) Run(params defs.StaticSourceRunParams) error {
+	sourceURL := params.ResolvedSource
+	if rest, ok := strings.CutPrefix(sourceURL, "hls://"); ok {
+		sourceURL = "http://" + rest
+	} else if rest, ok = strings.CutPrefix(sourceURL, "hlss://"); ok {
+		sourceURL = "https://" + rest
+	}
+
 	var subStream *stream.SubStream
 
 	defer func() {
@@ -73,7 +81,7 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 
 	if s.DumpPackets {
 		var proto string
-		if strings.HasPrefix(params.ResolvedSource, "https") {
+		if strings.HasPrefix(sourceURL, "https://") {
 			proto = "hlss"
 		} else {
 			proto = "hls"
@@ -95,10 +103,10 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 
 	var c *gohlslib.Client
 	c = &gohlslib.Client{
-		URI: params.ResolvedSource,
+		URI: sourceURL,
 		HTTPClient: &http.Client{
 			Timeout:   time.Duration(s.ReadTimeout),
-			Transport: tr,
+			Transport: &httpp.LoggerTransport{Transport: tr, Log: s},
 			Jar:       jar,
 		},
 		OnDownloadPrimaryPlaylist: func(u string) {
@@ -157,7 +165,7 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 
 		case <-params.Context.Done():
 			c.Close()
-			<-waitErr
+			<-waitErr //nolint:errcheck
 			return nil
 		}
 	}

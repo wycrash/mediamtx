@@ -33,7 +33,7 @@
 class MediaMTXMoQReader {
   static #RETRY_PAUSE = 2000;
 
-  static #MOQT_VERSION = "moqt-19";
+  static #MOQT_VERSION = "moqt-22";
 
   static #SETUP_TYPE = 0x2f00n;
   static #MSG_SUBSCRIBE = 0x03n;
@@ -295,7 +295,7 @@ class MediaMTXMoQReader {
         MediaMTXMoQReader.#concat(
           MediaMTXMoQReader.#encodeVarint(0),
           MediaMTXMoQReader.#encodeNamespace(MediaMTXMoQReader.#NAMESPACE),
-          MediaMTXMoQReader.#encodeString(".catalog"),
+          MediaMTXMoQReader.#encodeString("catalog"),
           this.#encodeAuthParams(),
         ),
       ),

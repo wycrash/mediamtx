@@ -79,12 +79,14 @@ type parent interface {
 
 // Source is a RTSP static source.
 type Source struct {
-	DumpPackets       bool
-	ReadTimeout       conf.Duration
-	WriteTimeout      conf.Duration
-	WriteQueueSize    int
-	UDPReadBufferSize uint
-	Parent            parent
+	DumpPackets        bool
+	ReadTimeout        conf.Duration
+	WriteTimeout       conf.Duration
+	WriteQueueSize     int
+	UDPReadBufferSize  uint
+	UDPWriteBufferSize uint
+	UDPMaxPayloadSize  int
+	Parent             parent
 
 	mutex  sync.RWMutex
 	client *gortsplib.Client
@@ -172,13 +174,20 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 		return err
 	}
 
+	udpReadBufferSize := s.UDPReadBufferSize
+	if params.Conf.RTSPUDPReadBufferSize != nil {
+		udpReadBufferSize = *params.Conf.RTSPUDPReadBufferSize
+	}
+
 	c := &gortsplib.Client{
-		Protocol:          params.Conf.RTSPTransport.Protocol,
-		ReadTimeout:       time.Duration(s.ReadTimeout),
-		WriteTimeout:      time.Duration(s.WriteTimeout),
-		UDPReadBufferSize: int(s.UDPReadBufferSize),
-		WriteQueueSize:    s.WriteQueueSize,
-		AnyPortEnable:     params.Conf.RTSPAnyPort,
+		Protocol:           params.Conf.RTSPTransport.Protocol,
+		ReadTimeout:        time.Duration(s.ReadTimeout),
+		WriteTimeout:       time.Duration(s.WriteTimeout),
+		UDPReadBufferSize:  int(udpReadBufferSize),
+		UDPWriteBufferSize: int(s.UDPWriteBufferSize),
+		WriteQueueSize:     s.WriteQueueSize,
+		MaxPacketSize:      s.UDPMaxPayloadSize,
+		AnyPortEnable:      params.Conf.RTSPAnyPort,
 		UDPSourcePortRange: [2]uint16{
 			uint16(params.Conf.RTSPUDPSourcePortRange[0]),
 			uint16(params.Conf.RTSPUDPSourcePortRange[1]),
@@ -228,10 +237,6 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 
 	c.Scheme = u.Scheme
 	c.Host = u.Host
-
-	if params.Conf.RTSPUDPReadBufferSize != nil {
-		s.UDPReadBufferSize = *params.Conf.RTSPUDPReadBufferSize
-	}
 
 	tlsConfig := ptls.MakeConfig(params.Conf.SourceFingerprint)
 
@@ -301,7 +306,7 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 
 		case <-params.Context.Done():
 			c.Close()
-			<-readErr
+			<-readErr //nolint:errcheck
 			return nil
 		}
 	}

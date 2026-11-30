@@ -293,7 +293,7 @@ func (c *Cleaner) deleteExpiredSegments(now time.Time, pathName string, pathConf
 		}
 	}
 
-	segments, err := recordstore.FindSegments(pathConf, pathName, nil, &end)
+	segments, err := recordstore.FindSegments(c.ctx, pathConf, pathName, nil, &end)
 	if err != nil {
 		return 0, err
 	}

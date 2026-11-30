@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 
@@ -27,9 +28,13 @@ var hlsIndex []byte
 //go:embed hls.min.js
 var hlsMinJS []byte
 
-func trailingSlashLocation(rawPath string, rawQuery string) string {
+func isUnsafeLocationPrefix(r rune) bool {
+	return r == '/' || r == '\\' || unicode.IsControl(r)
+}
+
+func sanitizedLocationWithSlash(rawPath string, rawQuery string) string {
 	res := path.Clean(rawPath)
-	res = strings.TrimLeft(res, "/\\")
+	res = strings.TrimLeftFunc(res, isUnsafeLocationPrefix)
 	res = "/" + res + "/"
 
 	if rawQuery != "" {
@@ -39,9 +44,9 @@ func trailingSlashLocation(rawPath string, rawQuery string) string {
 	return res
 }
 
-func sanitizeLocation(rawPath string, rawQuery string) string {
+func sanitizedLocation(rawPath string, rawQuery string) string {
 	res := path.Clean(rawPath)
-	res = strings.TrimLeft(res, "/\\")
+	res = strings.TrimLeftFunc(res, isUnsafeLocationPrefix)
 	res = "/" + res
 
 	if rawQuery != "" {
@@ -93,6 +98,7 @@ func (s *httpServer) initialize() error {
 		ServerKey:         s.serverKey,
 		Handler:           router,
 		Parent:            s,
+		OnListenError:     s.parent.onListenError,
 	}
 	err := s.inner.Initialize()
 	if err != nil {
@@ -189,7 +195,7 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 		dir = pa
 
 		if !strings.HasSuffix(dir, "/") {
-			ctx.Header("Location", trailingSlashLocation(ctx.Request.URL.Path, ctx.Request.URL.RawQuery))
+			ctx.Header("Location", sanitizedLocationWithSlash(ctx.Request.URL.Path, ctx.Request.URL.RawQuery))
 			ctx.Writer.WriteHeader(http.StatusFound)
 			return
 		}
@@ -198,10 +204,10 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 		contentTyp = index
 	}
 
-	isCDN := (s.cdnSecret != "" && ctx.Request.Header.Get("Authorization") == "Bearer "+s.cdnSecret)
+	if contentTyp == index {
+		creds := &auth.Credentials{}
+		creds.FromHTTP(ctx.Request)
 
-	switch contentTyp {
-	case index:
 		_, err := s.pathManager.FindPathConf(defs.PathFindPathConfReq{
 			Author: &logger.InlineWriter{
 				Parent: s,
@@ -212,7 +218,7 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 				Query:                ctx.Request.URL.RawQuery,
 				Publish:              false,
 				Proto:                auth.ProtocolHLS,
-				Credentials:          httpp.Credentials(ctx.Request),
+				Credentials:          creds,
 				IP:                   net.ParseIP(ctx.ClientIP()),
 				EnableAskCredentials: true,
 			},
@@ -237,60 +243,24 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 		ctx.Header("Content-Type", "text/html")
 		ctx.Writer.WriteHeader(http.StatusOK)
 		ctx.Writer.Write(hlsIndex)
+		return
+	}
 
-	case multivariantPlaylist:
-		if isCDN {
-			if existingMuxer, err := s.parent.getMuxer(serverGetMuxerReq{path: dir, create: false}); err == nil {
-				if sx := existingMuxer.getCDNSession(); sx != nil {
-					sx.lastRequestTime.Store(time.Now().UnixNano())
+	isCDN := (s.cdnSecret != "" && ctx.Request.Header.Get("Authorization") == "Bearer "+s.cdnSecret)
+	q := ctx.Request.URL.Query()
 
-					ctx.Writer = &responseWriterCounter{
-						ResponseWriter: ctx.Writer,
-						bytesSent:      &sx.bytesSent,
-					}
-					ctx.Request.URL.Path = fname
+	var sx *session
 
-					err = existingMuxer.handleRequest(ctx, isCDN)
-					if err != nil {
-						s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
-					}
-					return
-				}
-			}
-
-			sx := &session{
-				isCDN:           true,
-				remoteAddr:      httpp.RemoteAddr(ctx),
-				pathName:        dir,
-				externalCmdPool: s.parent.ExternalCmdPool,
-				pathManager:     s.pathManager,
-				server:          s.parent,
-			}
-			err := sx.initialize(ctx)
-			if err != nil {
-				if _, ok := errors.AsType[*defs.PathNoStreamAvailableError](err); ok {
-					s.writeErrorNoLog(ctx, http.StatusNotFound, err)
-					return
-				}
-
-				s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
-				return
-			}
-
-			ctx.Writer = &responseWriterCounter{
-				ResponseWriter: ctx.Writer,
-				bytesSent:      &sx.bytesSent,
-			}
-			ctx.Request.URL.Path = fname
-
-			err = sx.muxer.handleRequest(ctx, isCDN)
-			if err != nil {
-				s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
-			}
+	switch {
+	case isCDN:
+		sx = s.parent.findOrCreateCDNSession(dir)
+		if sx == nil {
+			s.writeErrorNoLog(ctx, http.StatusInternalServerError, fmt.Errorf("server is closing"))
 			return
 		}
 
-		if ctx.Request.URL.Query().Get("cookieCheck") != "1" {
+	case contentTyp == multivariantPlaylist:
+		if q.Get("cookieCheck") != "1" {
 			// Use exclusively partitioned cookies, which are not shared between different pages/domains.
 			// Unfortunately they are available on HTTPS only. In case of HTTP, fall back to query parameters,
 			// which are still not shared between different pages/domains but are visible in the URL.
@@ -303,155 +273,64 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 				HttpOnly:    true,
 			})
 
-			q := ctx.Request.URL.Query()
 			q.Set("cookieCheck", "1")
 			ctx.Request.URL.RawQuery = q.Encode()
-			ctx.Writer.Header().Set("Location", sanitizeLocation(ctx.Request.URL.Path, ctx.Request.URL.RawQuery))
+			ctx.Writer.Header().Set("Location", sanitizedLocation(ctx.Request.URL.Path, ctx.Request.URL.RawQuery))
 
 			ctx.Writer.WriteHeader(http.StatusFound)
 			return
 		}
 
-		q := ctx.Request.URL.Query()
 		q.Del("cookieCheck")
 		ctx.Request.URL.RawQuery = q.Encode()
 
-		sx := &session{
-			remoteAddr:      httpp.RemoteAddr(ctx),
-			pathName:        dir,
-			externalCmdPool: s.parent.ExternalCmdPool,
-			pathManager:     s.pathManager,
-			server:          s.parent,
-		}
-		err := sx.initialize(ctx)
-		if err != nil {
-			if terr, ok := errors.AsType[*auth.Error](err); ok {
-				if terr.AskCredentials {
-					ctx.Header("WWW-Authenticate", `Basic realm="mediamtx"`)
-					s.writeErrorNoLog(ctx, http.StatusUnauthorized, fmt.Errorf("authentication error"))
-					return
-				}
-
-				s.writeErrorNoLog(ctx, http.StatusUnauthorized, fmt.Errorf("authentication error"))
-				return
-			}
-
-			if _, ok := errors.AsType[*defs.PathNoStreamAvailableError](err); ok {
-				s.writeErrorNoLog(ctx, http.StatusNotFound, err)
-				return
-			}
-
-			s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
+		sx = s.parent.createNonCDNSession(dir, ctx)
+		if sx == nil {
+			s.writeErrorNoLog(ctx, http.StatusInternalServerError, fmt.Errorf("server is closing"))
 			return
 		}
-
-		if cookie, err2 := ctx.Request.Cookie("cookieCheck"); err2 == nil && cookie.Value == "1" {
-			// Use exclusively partitioned cookies for safety reasons.
-			// Unfortunately they are available on HTTPS only. In case of HTTP, fall back to query parameters,
-			// which are still not shared between different pages/domains but are visible in the URL.
-			http.SetCookie(ctx.Writer, &http.Cookie{
-				Name:        sessionCookieName,
-				Value:       sx.secret.String(),
-				SameSite:    http.SameSiteNoneMode,
-				Secure:      true,
-				Partitioned: true,
-				HttpOnly:    true,
-			})
-		} else {
-			q = ctx.Request.URL.Query()
-			q.Set(sessionQueryParamName, sx.secret.String())
-			ctx.Request.URL.RawQuery = q.Encode()
-		}
-
-		ctx.Writer = &responseWriterCounter{
-			ResponseWriter: ctx.Writer,
-			bytesSent:      &sx.bytesSent,
-		}
-
-		ctx.Request.URL.Path = fname
-
-		err = sx.muxer.handleRequest(ctx, isCDN)
-		if err != nil {
-			s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
-			return
-		}
-
-	case mediaPlaylist:
-		fallthrough
 
 	default:
-		var sx *session
-		if isCDN {
-			muxer, err := s.parent.getMuxer(serverGetMuxerReq{
-				path:   dir,
-				create: false,
-			})
-			if err != nil {
+		var err error
+		sx, err = s.parent.findNonCDNSession(dir, ctx)
+		if err != nil {
+			s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
+			return
+		}
+
+		if sx == nil {
+			// Session expired or muxer restarted. Re-authenticate with the
+			// token still present on media playlist / segment URLs (VLC does
+			// not go back to index.m3u8 to mint a new session).
+			sx = s.parent.createNonCDNSession(dir, ctx)
+			if sx == nil {
+				s.writeErrorNoLog(ctx, http.StatusInternalServerError, fmt.Errorf("server is closing"))
+				return
+			}
+		}
+	}
+
+	ctx.Request.URL.Path = fname
+
+	err := sx.handleRequest(ctx, q)
+	if err != nil {
+		if terr, ok := errors.AsType[*auth.Error](err); ok {
+			if terr.AskCredentials {
+				ctx.Header("WWW-Authenticate", `Basic realm="mediamtx"`)
 				s.writeErrorNoLog(ctx, http.StatusUnauthorized, fmt.Errorf("authentication error"))
 				return
 			}
-			sx = muxer.getCDNSession()
-		} else {
-			muxer, err := s.parent.getMuxer(serverGetMuxerReq{
-				path:   dir,
-				create: false,
-			})
-			if err == nil {
-				sx = muxer.findSession(ctx)
-			}
-			if sx == nil {
-				// Session expired or muxer restarted. Re-authenticate with the
-				// token still present on media playlist / segment URLs (VLC does
-				// not go back to index.m3u8 to mint a new session).
-				sx = &session{
-					remoteAddr:      httpp.RemoteAddr(ctx),
-					pathName:        dir,
-					externalCmdPool: s.parent.ExternalCmdPool,
-					pathManager:     s.pathManager,
-					server:          s.parent,
-				}
-				err = sx.initialize(ctx)
-				if err != nil {
-					if terr, ok := errors.AsType[*auth.Error](err); ok {
-						if terr.AskCredentials {
-							ctx.Header("WWW-Authenticate", `Basic realm="mediamtx"`)
-						}
-						s.writeErrorNoLog(ctx, http.StatusUnauthorized, fmt.Errorf("authentication error"))
-						return
-					}
-					if _, ok := errors.AsType[*defs.PathNoStreamAvailableError](err); ok {
-						s.writeErrorNoLog(ctx, http.StatusNotFound, err)
-						return
-					}
-					s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
-					return
-				}
 
-				q := ctx.Request.URL.Query()
-				q.Set(sessionQueryParamName, sx.secret.String())
-				ctx.Request.URL.RawQuery = q.Encode()
-			}
-		}
-		if sx == nil {
 			s.writeErrorNoLog(ctx, http.StatusUnauthorized, fmt.Errorf("authentication error"))
 			return
 		}
 
-		if isCDN {
-			sx.lastRequestTime.Store(time.Now().UnixNano())
-		}
-
-		ctx.Writer = &responseWriterCounter{
-			ResponseWriter: ctx.Writer,
-			bytesSent:      &sx.bytesSent,
-		}
-
-		ctx.Request.URL.Path = fname
-
-		err := sx.muxer.handleRequest(ctx, isCDN)
-		if err != nil {
-			s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
+		if _, ok := errors.AsType[*defs.PathNoStreamAvailableError](err); ok {
+			s.writeErrorNoLog(ctx, http.StatusNotFound, err)
 			return
 		}
+
+		s.writeErrorNoLog(ctx, http.StatusInternalServerError, err)
+		return
 	}
 }

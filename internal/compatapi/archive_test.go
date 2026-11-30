@@ -2,6 +2,7 @@ package compatapi
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -106,7 +107,7 @@ func TestArchiveMP4(t *testing.T) {
 	fpath := recordstore.Path{Path: "mypath", Start: segStart}.Encode(recPath)
 	writeArchiveTestSegment(t, fpath)
 
-	segments, err := recordstore.FindSegments(pathConf, "mypath", &segStart, ptrTime(segStart.Add(3*time.Second)))
+	segments, err := recordstore.FindSegments(context.Background(), pathConf, "mypath", &segStart, ptrTime(segStart.Add(3*time.Second)))
 	require.NoError(t, err)
 	require.NotEmpty(t, segments)
 

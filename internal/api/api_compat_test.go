@@ -1,4 +1,4 @@
-package api //nolint:revive
+package api_test
 
 import (
 	"fmt"
@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/compatapi"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
@@ -101,7 +102,7 @@ func TestCompatSessionsList(t *testing.T) {
 		},
 	}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -162,7 +163,7 @@ func TestCompatSessionsGet(t *testing.T) {
 		},
 	}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -204,7 +205,7 @@ func TestCompatSessionsKick(t *testing.T) {
 		},
 	}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -229,7 +230,7 @@ func TestCompatSessionsKick(t *testing.T) {
 func TestCompatSessionsKickNotFound(t *testing.T) {
 	compatServer := &testCompatServer{}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -260,7 +261,7 @@ func TestCompatSessionsKickNotFound(t *testing.T) {
 func TestCompatIndexRebuildAll(t *testing.T) {
 	compatServer := &testCompatServer{}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -288,7 +289,7 @@ func TestCompatIndexRebuildAll(t *testing.T) {
 func TestCompatIndexRebuildPath(t *testing.T) {
 	compatServer := &testCompatServer{}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -317,7 +318,7 @@ func TestCompatIndexRebuildPath(t *testing.T) {
 func TestCompatIndexRebuildPathNotFound(t *testing.T) {
 	compatServer := &testCompatServer{}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -347,7 +348,7 @@ func TestCompatIndexRebuildPathNotFound(t *testing.T) {
 func TestCompatIndexStatus(t *testing.T) {
 	compatServer := &testCompatServer{}
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -373,7 +374,7 @@ func TestCompatIndexStatus(t *testing.T) {
 }
 
 func TestCompatIndexNotReadyThenAttached(t *testing.T) {
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),

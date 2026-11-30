@@ -55,7 +55,7 @@ func (s *Server) onArchiveMP4(ctx *gin.Context, pathName string, start time.Time
 	}
 
 	end := start.Add(duration)
-	segments, err := recordstore.FindSegments(pathConf, pathName, &start, &end)
+	segments, err := recordstore.FindSegments(ctx.Request.Context(), pathConf, pathName, &start, &end)
 	if err != nil {
 		if errors.Is(err, recordstore.ErrNoSegmentsFound) {
 			s.writeError(ctx, http.StatusNotFound, err)

@@ -2,6 +2,7 @@ package playback
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -18,20 +19,6 @@ import (
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/recordstore"
 )
-
-type writerWrapper struct {
-	ctx     *gin.Context
-	written bool
-}
-
-func (w *writerWrapper) Write(p []byte) (int, error) {
-	if !w.written {
-		w.written = true
-		w.ctx.Header("Accept-Ranges", "none")
-		w.ctx.Header("Content-Type", "video/mp4")
-	}
-	return w.ctx.Writer.Write(p)
-}
 
 func parseDuration(raw string) (time.Duration, error) {
 	// seconds
@@ -53,6 +40,7 @@ func muxSegmentDTS(firstMtxi *recordstore.Mtxi, startOffset time.Duration, start
 }
 
 func seekAndMux(
+	ctx context.Context,
 	recordFormat conf.RecordFormat,
 	segments []*recordstore.Segment,
 	start time.Time,
@@ -81,6 +69,10 @@ func seekAndMux(
 	}()
 
 	for _, seg := range segments {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		f, err := os.Open(seg.Fpath)
 		if err != nil {
 			if glue {
@@ -90,7 +82,7 @@ func seekAndMux(
 		}
 		opened = append(opened, f)
 
-		init, _, err := segmentFMP4ReadHeader(f)
+		init, _, err := recordstore.SegmentFMP4ReadHeader(f)
 		if err != nil {
 			if glue {
 				continue
@@ -118,8 +110,11 @@ func seekAndMux(
 			prevInit = init
 		}
 
-		segmentDuration, err := segmentFMP4MuxParts(f, dts, duration, firstInit.Tracks, m)
+		segmentDuration, err := segmentFMP4MuxParts(ctx, f, dts, duration, firstInit.Tracks, m)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return err
+			}
 			if !glue {
 				return err
 			}
@@ -189,7 +184,21 @@ func muxSegments(
 	default:
 		return fmt.Errorf("invalid format: %s", format)
 	}
-	return seekAndMux(recordFormat, segments, start, duration, m, glue)
+	return seekAndMux(context.Background(), recordFormat, segments, start, duration, m, glue)
+}
+
+type writerWrapper struct {
+	ctx     *gin.Context
+	written bool
+}
+
+func (w *writerWrapper) Write(p []byte) (int, error) {
+	if !w.written {
+		w.written = true
+		w.ctx.Header("Accept-Ranges", "none")
+		w.ctx.Header("Content-Type", "video/mp4")
+	}
+	return w.ctx.Writer.Write(p)
 }
 
 func (s *Server) onGet(ctx *gin.Context) {
@@ -233,8 +242,13 @@ func (s *Server) onGet(ctx *gin.Context) {
 	}
 
 	end := start.Add(duration)
-	segments, err := recordstore.FindSegments(pathConf, pathName, &start, &end)
+	segments, err := recordstore.FindSegments(ctx.Request.Context(), pathConf, pathName, &start, &end)
 	if err != nil {
+		// user aborted the request
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+
 		if errors.Is(err, recordstore.ErrNoSegmentsFound) {
 			s.writeError(ctx, http.StatusNotFound, err)
 		} else {
@@ -244,10 +258,20 @@ func (s *Server) onGet(ctx *gin.Context) {
 	}
 
 	ww := &writerWrapper{ctx: ctx}
-	err = MuxSegments(pathConf.RecordFormat, segments, start, duration, format, ww)
+	var m muxer
+	switch format {
+	case "", "fmp4":
+		m = &muxerFMP4{w: ww}
+	case "mp4":
+		m = &muxerMP4{w: ww}
+	}
+	err = seekAndMux(ctx.Request.Context(), pathConf.RecordFormat, segments, start, duration, m, false)
 	if err != nil {
 		// user aborted the download
 		if _, ok := errors.AsType[*net.OpError](err); ok {
+			return
+		}
+		if errors.Is(err, context.Canceled) {
 			return
 		}
 

@@ -220,6 +220,11 @@ func FromStream(origDesc, outDesc *description.Session) (*catalog.Catalog, []Set
 					outH264 = forma
 				}
 				h264Track := catalog.Track{
+					// avc1 (out-of-band parameters) is the only one supported by iOS Safari (iOS 26.6).
+					// use that even though we should be using avc3 (in-band parameters).
+					// in-band parameters seem to be supported anyway by calling #videoDecoder.configure()
+					// when receiving them.
+					// Without parameter sets the catalog advertises avc3; h264CodecString switches to avc1 once SPS is known.
 					Codec:     "avc3.640028",
 					ClockRate: forma.ClockRate(),
 				}
@@ -333,13 +338,20 @@ func FromStream(origDesc, outDesc *description.Session) (*catalog.Catalog, []Set
 						return nil, nil, err
 					}
 
+					channels := int(forma.Config.ChannelConfig)
+
+					// channel configuration 7 stands for 8 channels
+					if forma.Config.ChannelConfig == 7 {
+						channels = 8
+					}
+
 					addTrack(
 						media,
 						forma,
 						catalog.Track{
 							Codec:      "mp4a.40.2",
 							Samplerate: forma.Config.SampleRate,
-							Channels:   int(forma.Config.ChannelConfig),
+							Channels:   channels,
 							ClockRate:  forma.ClockRate(),
 							InitData:   base64.StdEncoding.EncodeToString(enc),
 						},

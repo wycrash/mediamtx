@@ -3,6 +3,7 @@ package api //nolint:revive
 import (
 	"net/http"
 
+	"github.com/bluenviron/mediacommon/v2/pkg/limitedreader"
 	"github.com/gin-gonic/gin"
 
 	"github.com/bluenviron/mediamtx/internal/conf"
@@ -10,22 +11,22 @@ import (
 )
 
 func (a *API) onConfigPathDefaultsGet(ctx *gin.Context) {
-	c := conf.Redact(a.Parent.APIConfigSnapshot())
+	c := a.Parent.APIConfigRedactedSnapshot()
 
 	ctx.JSON(http.StatusOK, c.PathDefaults)
 }
 
 func (a *API) onConfigPathDefaultsPatch(ctx *gin.Context) {
 	var p conf.OptionalPath
-	err := jsonwrapper.Decode(&customLimitReader{ctx.Request.Body, maxInboundConfigSize}, &p)
+	err := jsonwrapper.Decode(&limitedreader.Reader{R: ctx.Request.Body, N: maxInboundConfigSize}, &p)
 	if err != nil {
 		a.writeError(ctx, http.StatusBadRequest, err)
 		return
 	}
 
-	err = a.Parent.APIConfigPathDefaultsPatch(p)
+	err = a.Parent.APIConfigPathDefaultsPatch(a.ctx, p)
 	if err != nil {
-		a.writeError(ctx, http.StatusBadRequest, err)
+		a.writeConfigWriteError(ctx, err)
 		return
 	}
 

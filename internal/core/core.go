@@ -15,12 +15,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/alecthomas/kong"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/auth"
@@ -81,6 +81,13 @@ func formatConfPaths(paths []string) []string {
 		list[i] = a
 	}
 	return list
+}
+
+func optionalAllowOrigins(origins *[]string) []string {
+	if origins == nil {
+		return nil
+	}
+	return *origins
 }
 
 func newTempLogger() (*logger.Logger, error) {
@@ -168,18 +175,6 @@ func (p *Core) wireRecordCleanerLister() {
 	p.recordCleaner.SetSegmentLister(nil)
 }
 
-func getRTPMaxPayloadSize(udpMaxPayloadSize int, rtspEncryption conf.Encryption) int {
-	// UDP max payload size - 12 (RTP header)
-	v := udpMaxPayloadSize - 12
-
-	// 10 (SRTP HMAC SHA1 authentication tag)
-	if rtspEncryption == conf.EncryptionOptional || rtspEncryption == conf.EncryptionStrict {
-		v -= 10
-	}
-
-	return v
-}
-
 func supportsIPv6() bool {
 	ln, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: 0})
 	if err != nil {
@@ -190,6 +185,34 @@ func supportsIPv6() bool {
 	return true
 }
 
+// matchInternalUserIDs returns the IDs of newUsers. Users are matched by
+// configuration and not by position, therefore a user that is unchanged,
+// added, removed or moved keeps its ID, and only new users get a new one.
+func matchInternalUserIDs(
+	oldUsers []conf.AuthInternalUser,
+	oldIDs []uuid.UUID,
+	newUsers []conf.AuthInternalUser,
+) []uuid.UUID {
+	reused := make([]bool, len(oldUsers))
+	ids := make([]uuid.UUID, len(newUsers))
+
+	for i, user := range newUsers {
+		for j, old := range oldUsers {
+			if !reused[j] && j < len(oldIDs) && reflect.DeepEqual(old, user) {
+				reused[j] = true
+				ids[i] = oldIDs[j]
+				break
+			}
+		}
+
+		if ids[i] == uuid.Nil {
+			ids[i] = uuid.New()
+		}
+	}
+
+	return ids
+}
+
 var cli struct {
 	Confpath     string `arg:"" default:""`
 	Version      bool   `help:"print version"`
@@ -198,45 +221,11 @@ var cli struct {
 	ValidateConf string `help:"check whether a configuration file is valid" placeholder:"path"`
 }
 
-type configGlobalPatchReq struct {
-	conf conf.OptionalGlobal
-	res  chan error
-}
-
-type configPathDefaultsPatchReq struct {
-	conf conf.OptionalPath
-	res  chan error
-}
-
-type configPathAddReq struct {
-	name string
-	conf conf.OptionalPath
-	res  chan error
-}
-
-type configPathPatchReq struct {
-	name string
-	conf conf.OptionalPath
-	res  chan error
-}
-
-type configPathReplaceReq struct {
-	name string
-	conf conf.OptionalPath
-	res  chan error
-}
-
-type configPathDeleteReq struct {
-	name string
-	res  chan error
-}
-
 // Core is an instance of MediaMTX.
 type Core struct {
 	ctx             context.Context
 	ctxCancel       func()
 	confPath        string
-	conf            atomic.Pointer[conf.Conf]
 	supportsIPv6    bool
 	logger          *logger.Logger
 	logRing         *logger.Ring
@@ -264,15 +253,24 @@ type Core struct {
 	api              *api.API
 	confWatcher      *confwatcher.ConfWatcher
 
+	confMutex       sync.RWMutex
+	conf            *conf.Conf
+	internalUserIDs []uuid.UUID
+
 	// in
-	chAPIConfigGlobalPatch       chan configGlobalPatchReq
-	chAPIConfigPathDefaultsPatch chan configPathDefaultsPatchReq
-	chAPIConfigPathAdd           chan configPathAddReq
-	chAPIConfigPathPatch         chan configPathPatchReq
-	chAPIConfigPathReplace       chan configPathReplaceReq
-	chAPIConfigPathDelete        chan configPathDeleteReq
-	chAPIRestart                 chan struct{}
-	upgradeMu                    sync.Mutex
+	chFatalError                   chan struct{}
+	chAPIConfigGlobalPatch         chan configGlobalPatchReq
+	chAPIConfigPathDefaultsPatch   chan configPathDefaultsPatchReq
+	chAPIConfigPathAdd             chan configPathAddReq
+	chAPIConfigPathPatch           chan configPathPatchReq
+	chAPIConfigPathReplace         chan configPathReplaceReq
+	chAPIConfigPathDelete          chan configPathDeleteReq
+	chAPIConfigInternalUserAdd     chan configInternalUserReq
+	chAPIConfigInternalUserPatch   chan configInternalUserReq
+	chAPIConfigInternalUserReplace chan configInternalUserReq
+	chAPIConfigInternalUserDelete  chan configInternalUserReq
+	chAPIRestart                   chan struct{}
+	upgradeMu                      sync.Mutex
 
 	chConfPersist       chan *conf.Conf
 	chConfPersistErrors chan error
@@ -328,32 +326,23 @@ func New(args []string) (*Core, bool) {
 	}
 
 	if cli.CheckVersion {
-		var info *upgrade.Info
-		info, err = upgrade.CheckVersion(string(version))
-		if err != nil {
-			fmt.Printf("ERR: %v\n", err)
+		info, err2 := upgrade.CheckVersion(string(version))
+		if err2 != nil {
+			fmt.Printf("ERR: %v\n", err2)
 			os.Exit(1)
 		}
 		if info.Available {
-			fmt.Printf("a new version is available: %v (current: %v)\n", info.Latest, info.Current)
 			os.Exit(2)
 		}
-		fmt.Printf("current version (%v) is up to date\n", info.Current)
 		os.Exit(0)
 	}
 
 	if cli.Upgrade {
-		var info *upgrade.Info
-		info, err = upgrade.Upgrade(string(version), getArch())
-		if err != nil {
-			fmt.Printf("ERR: %v\n", err)
+		_, err2 := upgrade.Upgrade(string(version), getArch())
+		if err2 != nil {
+			fmt.Printf("ERR: %v\n", err2)
 			os.Exit(1)
 		}
-		if !info.Available {
-			fmt.Printf("current version (%v) is up to date\n", info.Current)
-			os.Exit(0)
-		}
-		fmt.Printf("MediaMTX upgraded successfully from %v to %v.\n", info.Current, info.Latest)
 		os.Exit(0)
 	}
 
@@ -368,20 +357,25 @@ func New(args []string) (*Core, bool) {
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
 	p := &Core{
-		ctx:                          ctx,
-		ctxCancel:                    ctxCancel,
-		chAPIConfigGlobalPatch:       make(chan configGlobalPatchReq),
-		chAPIConfigPathDefaultsPatch: make(chan configPathDefaultsPatchReq),
-		chAPIConfigPathAdd:           make(chan configPathAddReq),
-		chAPIConfigPathPatch:         make(chan configPathPatchReq),
-		chAPIConfigPathReplace:       make(chan configPathReplaceReq),
-		chAPIConfigPathDelete:        make(chan configPathDeleteReq),
-		chAPIRestart:                 make(chan struct{}, 1),
-		chConfPersist:                make(chan *conf.Conf, 1),
-		chConfPersistErrors:          make(chan error, 1),
-		confPersistDone:              make(chan struct{}),
-		saveConf:                     confpersist.Save,
-		done:                         make(chan struct{}),
+		ctx:                            ctx,
+		ctxCancel:                      ctxCancel,
+		chFatalError:                   make(chan struct{}),
+		chAPIConfigGlobalPatch:         make(chan configGlobalPatchReq),
+		chAPIConfigPathDefaultsPatch:   make(chan configPathDefaultsPatchReq),
+		chAPIConfigPathAdd:             make(chan configPathAddReq),
+		chAPIConfigPathPatch:           make(chan configPathPatchReq),
+		chAPIConfigPathReplace:         make(chan configPathReplaceReq),
+		chAPIConfigPathDelete:          make(chan configPathDeleteReq),
+		chAPIConfigInternalUserAdd:     make(chan configInternalUserReq),
+		chAPIConfigInternalUserPatch:   make(chan configInternalUserReq),
+		chAPIConfigInternalUserReplace: make(chan configInternalUserReq),
+		chAPIConfigInternalUserDelete:  make(chan configInternalUserReq),
+		chAPIRestart:                   make(chan struct{}, 1),
+		chConfPersist:                  make(chan *conf.Conf, 1),
+		chConfPersistErrors:            make(chan error, 1),
+		confPersistDone:                make(chan struct{}),
+		saveConf:                       confpersist.Save,
+		done:                           make(chan struct{}),
 	}
 
 	tempLogger, err := newTempLogger()
@@ -400,7 +394,8 @@ func New(args []string) (*Core, bool) {
 	}
 
 	p.confPath = confPath
-	p.conf.Store(loadedConf)
+	p.conf = loadedConf
+	p.internalUserIDs = newInternalUserIDs(len(loadedConf.AuthInternalUsers))
 
 	err = p.createResources(true)
 	if err != nil {
@@ -409,7 +404,7 @@ func New(args []string) (*Core, bool) {
 		} else {
 			fmt.Printf("ERR: %s\n", err)
 		}
-		p.closeResources(nil)
+		p.closeResources(nil) //nolint:errcheck
 		return nil, false
 	}
 
@@ -457,6 +452,9 @@ func (p *Core) run() {
 outer:
 	for {
 		select {
+		case <-p.chFatalError:
+			break outer
+
 		case <-p.chAPIRestart:
 			p.Log(logger.Info, "restarting (API request)")
 			// let the HTTP response leave the socket before listeners are closed
@@ -468,6 +466,7 @@ outer:
 			if confpersist.Exists(confpersist.JSONPath(p.confPath)) {
 				p.Log(logger.Warn, "ignoring YAML changes in %s because runtime config %s exists",
 					p.confPath, confpersist.JSONPath(p.confPath))
+				break
 			}
 
 			p.Log(logger.Info, "reloading configuration (file changed)")
@@ -478,7 +477,7 @@ outer:
 				break outer
 			}
 
-			err = p.reloadConf(newConf)
+			err = p.applyConf(newConf)
 			if err != nil {
 				p.Log(logger.Error, "%s", err)
 				break outer
@@ -486,27 +485,133 @@ outer:
 
 		case req := <-p.chAPIConfigGlobalPatch:
 			newConf, err := p.doAPIConfigGlobalPatch(req.conf)
-			p.acceptConfig(newConf, err, req.res)
+
+			// reply before reloading, since the reload might cause the API server to close.
+			req.res <- err
+
+			if err == nil {
+				err = p.applyConf(newConf)
+				if err != nil {
+					p.Log(logger.Error, "%s", err)
+					break outer
+				}
+			}
 
 		case req := <-p.chAPIConfigPathDefaultsPatch:
 			newConf, err := p.doAPIConfigPathDefaultsPatch(req.conf)
-			p.acceptConfig(newConf, err, req.res)
+
+			var fatalErr error
+			if err == nil {
+				fatalErr = p.applyConf(newConf)
+				err = fatalErr
+			}
+
+			req.res <- err
+
+			if fatalErr != nil {
+				p.Log(logger.Error, "%s", fatalErr)
+				break outer
+			}
 
 		case req := <-p.chAPIConfigPathAdd:
 			newConf, err := p.doAPIConfigPathAdd(req.name, req.conf)
-			p.acceptConfig(newConf, err, req.res)
+
+			var fatalErr error
+			if err == nil {
+				fatalErr = p.applyConf(newConf)
+				err = fatalErr
+			}
+
+			req.res <- err
+
+			if fatalErr != nil {
+				p.Log(logger.Error, "%s", fatalErr)
+				break outer
+			}
 
 		case req := <-p.chAPIConfigPathPatch:
 			newConf, err := p.doAPIConfigPathPatch(req.name, req.conf)
-			p.acceptConfig(newConf, err, req.res)
+
+			var fatalErr error
+			if err == nil {
+				fatalErr = p.applyConf(newConf)
+				err = fatalErr
+			}
+
+			req.res <- err
+
+			if fatalErr != nil {
+				p.Log(logger.Error, "%s", fatalErr)
+				break outer
+			}
 
 		case req := <-p.chAPIConfigPathReplace:
 			newConf, err := p.doAPIConfigPathReplace(req.name, req.conf)
-			p.acceptConfig(newConf, err, req.res)
+
+			var fatalErr error
+			if err == nil {
+				fatalErr = p.applyConf(newConf)
+				err = fatalErr
+			}
+
+			req.res <- err
+
+			if fatalErr != nil {
+				p.Log(logger.Error, "%s", fatalErr)
+				break outer
+			}
 
 		case req := <-p.chAPIConfigPathDelete:
 			newConf, err := p.doAPIConfigPathDelete(req.name)
-			p.acceptConfig(newConf, err, req.res)
+
+			var fatalErr error
+			if err == nil {
+				fatalErr = p.applyConf(newConf)
+				err = fatalErr
+			}
+
+			req.res <- err
+
+			if fatalErr != nil {
+				p.Log(logger.Error, "%s", fatalErr)
+				break outer
+			}
+
+		case req := <-p.chAPIConfigInternalUserAdd:
+			newConf, newIDs, id, err := p.doAPIConfigInternalUserAdd(req)
+
+			if err == nil {
+				p.applyInternalUsers(newConf, newIDs)
+			}
+
+			req.res <- configInternalUserRes{id: id, err: err}
+
+		case req := <-p.chAPIConfigInternalUserPatch:
+			newConf, newIDs, id, err := p.doAPIConfigInternalUserPatch(req)
+
+			if err == nil {
+				p.applyInternalUsers(newConf, newIDs)
+			}
+
+			req.res <- configInternalUserRes{id: id, err: err}
+
+		case req := <-p.chAPIConfigInternalUserReplace:
+			newConf, newIDs, id, err := p.doAPIConfigInternalUserReplace(req)
+
+			if err == nil {
+				p.applyInternalUsers(newConf, newIDs)
+			}
+
+			req.res <- configInternalUserRes{id: id, err: err}
+
+		case req := <-p.chAPIConfigInternalUserDelete:
+			newConf, newIDs, id, err := p.doAPIConfigInternalUserDelete(req)
+
+			if err == nil {
+				p.applyInternalUsers(newConf, newIDs)
+			}
+
+			req.res <- configInternalUserRes{id: id, err: err}
 
 		case err := <-p.chConfPersistErrors:
 			p.Log(logger.Error, "failed to persist configuration to %s: %s", confpersist.JSONPath(p.confPath), err)
@@ -524,7 +629,7 @@ outer:
 	close(p.chConfPersist)
 	<-p.confPersistDone
 
-	p.closeResources(nil)
+	p.closeResources(nil) //nolint:errcheck
 
 	if restart {
 		err := reexec()
@@ -536,17 +641,25 @@ outer:
 	}
 }
 
+// OnFatalError is called by servers.
+func (p *Core) OnFatalError(ctx context.Context, _ error) {
+	select {
+	case p.chFatalError <- struct{}{}:
+	case <-ctx.Done():
+	case <-p.ctx.Done():
+	}
+}
+
 func (p *Core) createResources(initial bool) error {
-	currentConf := p.conf.Load()
 	var err error
 
 	if p.logger == nil {
 		i := &logger.Logger{
-			Level:        logger.Level(currentConf.LogLevel),
-			Destinations: currentConf.LogDestinations.ToDestinations(),
-			Structured:   currentConf.LogStructured,
-			File:         currentConf.LogFile,
-			SysLogPrefix: currentConf.SysLogPrefix,
+			Level:        logger.Level(p.conf.LogLevel),
+			Destinations: p.conf.LogDestinations.ToDestinations(),
+			Structured:   p.conf.LogStructured,
+			File:         p.conf.LogFile,
+			SysLogPrefix: p.conf.SysLogPrefix,
 			Ring:         p.logRing,
 		}
 		err = i.Initialize()
@@ -589,34 +702,36 @@ func (p *Core) createResources(initial bool) error {
 
 	if p.authManager == nil {
 		p.authManager = &auth.Manager{
-			Method:             currentConf.AuthMethod,
-			InternalUsers:      currentConf.AuthInternalUsers,
-			HTTPAddress:        currentConf.AuthHTTPAddress,
-			HTTPFingerprint:    currentConf.AuthHTTPFingerprint,
-			HTTPExclude:        currentConf.AuthHTTPExclude,
-			JWTJWKS:            currentConf.AuthJWTJWKS,
-			JWTJWKSFingerprint: currentConf.AuthJWTJWKSFingerprint,
-			JWTClaimKey:        currentConf.AuthJWTClaimKey,
-			JWTExclude:         currentConf.AuthJWTExclude,
-			JWTInHTTPQuery:     currentConf.AuthJWTInHTTPQuery,
-			JWTIssuer:          currentConf.AuthJWTIssuer,
-			JWTAudience:        currentConf.AuthJWTAudience,
-			ReadTimeout:        time.Duration(currentConf.ReadTimeout),
+			Method:             p.conf.AuthMethod,
+			InternalUsers:      p.conf.AuthInternalUsersComputed,
+			HTTPAddress:        p.conf.AuthHTTPAddress,
+			HTTPFingerprint:    p.conf.AuthHTTPFingerprint,
+			HTTPExclude:        p.conf.AuthHTTPExclude,
+			JWTJWKS:            p.conf.AuthJWTJWKS,
+			JWTJWKSFingerprint: p.conf.AuthJWTJWKSFingerprint,
+			JWTClaimKey:        p.conf.AuthJWTClaimKey,
+			JWTExclude:         p.conf.AuthJWTExclude,
+			JWTInHTTPQuery:     p.conf.AuthJWTInHTTPQuery,
+			JWTIssuer:          p.conf.AuthJWTIssuer,
+			JWTAudience:        p.conf.AuthJWTAudience,
+			ReadTimeout:        time.Duration(p.conf.ReadTimeout),
+			Parent:             p,
 		}
+		p.authManager.Initialize()
 	}
 
-	if currentConf.Metrics &&
+	if p.conf.Metrics &&
 		p.metrics == nil {
 		i := &metrics.Metrics{
-			Address:        currentConf.MetricsAddress,
-			DumpPackets:    currentConf.DumpPackets,
-			Encryption:     currentConf.MetricsEncryption,
-			ServerKey:      currentConf.MetricsServerKey,
-			ServerCert:     currentConf.MetricsServerCert,
-			AllowOrigins:   currentConf.MetricsAllowOrigins,
-			TrustedProxies: currentConf.MetricsTrustedProxies,
-			ReadTimeout:    currentConf.ReadTimeout,
-			WriteTimeout:   currentConf.WriteTimeout,
+			Address:        p.conf.MetricsAddress,
+			DumpPackets:    p.conf.DumpPackets,
+			Encryption:     p.conf.MetricsEncryption,
+			ServerKey:      p.conf.MetricsServerKey,
+			ServerCert:     p.conf.MetricsServerCert,
+			AllowOrigins:   optionalAllowOrigins(p.conf.MetricsAllowOrigins),
+			TrustedProxies: p.conf.MetricsTrustedProxies,
+			ReadTimeout:    p.conf.ReadTimeout,
+			WriteTimeout:   p.conf.WriteTimeout,
 			AuthManager:    p.authManager,
 			Parent:         p,
 		}
@@ -627,18 +742,18 @@ func (p *Core) createResources(initial bool) error {
 		p.metrics = i
 	}
 
-	if currentConf.PPROF &&
+	if p.conf.PPROF &&
 		p.pprof == nil {
 		i := &pprof.PPROF{
-			Address:        currentConf.PPROFAddress,
-			DumpPackets:    currentConf.DumpPackets,
-			Encryption:     currentConf.PPROFEncryption,
-			ServerKey:      currentConf.PPROFServerKey,
-			ServerCert:     currentConf.PPROFServerCert,
-			AllowOrigins:   currentConf.PPROFAllowOrigins,
-			TrustedProxies: currentConf.PPROFTrustedProxies,
-			ReadTimeout:    currentConf.ReadTimeout,
-			WriteTimeout:   currentConf.WriteTimeout,
+			Address:        p.conf.PPROFAddress,
+			DumpPackets:    p.conf.DumpPackets,
+			Encryption:     p.conf.PPROFEncryption,
+			ServerKey:      p.conf.PPROFServerKey,
+			ServerCert:     p.conf.PPROFServerCert,
+			AllowOrigins:   optionalAllowOrigins(p.conf.PPROFAllowOrigins),
+			TrustedProxies: p.conf.PPROFTrustedProxies,
+			ReadTimeout:    p.conf.ReadTimeout,
+			WriteTimeout:   p.conf.WriteTimeout,
 			AuthManager:    p.authManager,
 			Parent:         p,
 		}
@@ -650,10 +765,10 @@ func (p *Core) createResources(initial bool) error {
 	}
 
 	if p.recordCleaner == nil &&
-		needsRecordCleaner(currentConf.Paths, currentConf.Storages) {
+		needsRecordCleaner(p.conf.Paths, p.conf.Storages) {
 		p.recordCleaner = &recordcleaner.Cleaner{
-			PathConfs: currentConf.Paths,
-			Storages:  currentConf.Storages,
+			PathConfs: p.conf.Paths,
+			Storages:  p.conf.Storages,
 			Parent:    p,
 			MaintMu:   &p.recordingMaintMu,
 			OnSegmentRemove: func(fpath string) {
@@ -677,19 +792,19 @@ func (p *Core) createResources(initial bool) error {
 		p.wireRecordCleanerLister()
 	}
 
-	if currentConf.Playback &&
+	if p.conf.Playback &&
 		p.playbackServer == nil {
 		i := &playback.Server{
-			Address:        currentConf.PlaybackAddress,
-			DumpPackets:    currentConf.DumpPackets,
-			Encryption:     currentConf.PlaybackEncryption,
-			ServerKey:      currentConf.PlaybackServerKey,
-			ServerCert:     currentConf.PlaybackServerCert,
-			AllowOrigins:   currentConf.PlaybackAllowOrigins,
-			TrustedProxies: currentConf.PlaybackTrustedProxies,
-			ReadTimeout:    currentConf.ReadTimeout,
-			WriteTimeout:   currentConf.WriteTimeout,
-			PathConfs:      currentConf.Paths,
+			Address:        p.conf.PlaybackAddress,
+			DumpPackets:    p.conf.DumpPackets,
+			Encryption:     p.conf.PlaybackEncryption,
+			ServerKey:      p.conf.PlaybackServerKey,
+			ServerCert:     p.conf.PlaybackServerCert,
+			AllowOrigins:   p.conf.PlaybackAllowOrigins,
+			TrustedProxies: p.conf.PlaybackTrustedProxies,
+			ReadTimeout:    p.conf.ReadTimeout,
+			WriteTimeout:   p.conf.WriteTimeout,
+			PathConfs:      p.conf.Paths,
 			AuthManager:    p.authManager,
 			Parent:         p,
 		}
@@ -702,24 +817,24 @@ func (p *Core) createResources(initial bool) error {
 
 	// Compat HTTP must listen before recorders start so live segments are
 	// not lost while the DVR index is still loading from disk.
-	if currentConf.CompatAPI &&
+	if p.conf.CompatAPI &&
 		p.compatServer == nil {
 		i := &compatapi.Server{
-			Address:              currentConf.CompatAPIAddress,
-			Encryption:           currentConf.CompatAPIEncryption,
-			ServerKey:            currentConf.CompatAPIServerKey,
-			ServerCert:           currentConf.CompatAPIServerCert,
-			DumpPackets:          currentConf.DumpPackets,
-			AllowOrigins:         currentConf.CompatAPIAllowOrigins,
-			TrustedProxies:       currentConf.CompatAPITrustedProxies,
-			ReadTimeout:          currentConf.ReadTimeout,
-			WriteTimeout:         currentConf.WriteTimeout,
-			TimeOffsetMinutes:    currentConf.CompatAPITimeOffsetMinutes,
-			IndexUpdateInterval:  currentConf.CompatAPIIndexUpdateInterval,
-			IndexEngine:          currentConf.CompatAPIIndexEngine,
-			IndexEngineHybridDay: currentConf.CompatAPIIndexEngineHybridDay,
+			Address:              p.conf.CompatAPIAddress,
+			Encryption:           p.conf.CompatAPIEncryption,
+			ServerKey:            p.conf.CompatAPIServerKey,
+			ServerCert:           p.conf.CompatAPIServerCert,
+			DumpPackets:          p.conf.DumpPackets,
+			AllowOrigins:         p.conf.CompatAPIAllowOrigins,
+			TrustedProxies:       p.conf.CompatAPITrustedProxies,
+			ReadTimeout:          p.conf.ReadTimeout,
+			WriteTimeout:         p.conf.WriteTimeout,
+			TimeOffsetMinutes:    p.conf.CompatAPITimeOffsetMinutes,
+			IndexUpdateInterval:  p.conf.CompatAPIIndexUpdateInterval,
+			IndexEngine:          p.conf.CompatAPIIndexEngine,
+			IndexEngineHybridDay: p.conf.CompatAPIIndexEngineHybridDay,
 			HLSHandler:           p.hlsServer,
-			PathConfs:            currentConf.Paths,
+			PathConfs:            p.conf.Paths,
 			PathManager:          p.pathManager,
 			AuthManager:          p.authManager,
 			Parent:               p,
@@ -740,12 +855,10 @@ func (p *Core) createResources(initial bool) error {
 	}
 
 	if p.pathManager == nil {
-		rtpMaxPayloadSize := getRTPMaxPayloadSize(currentConf.UDPMaxPayloadSize, currentConf.RTSPEncryption)
-
 		if p.storageReg == nil {
-			p.storageReg = storage.NewRegistry(currentConf.Storages)
+			p.storageReg = storage.NewRegistry(p.conf.Storages)
 		} else {
-			p.storageReg.Reload(currentConf.Storages)
+			p.storageReg.Reload(p.conf.Storages)
 		}
 		p.storageReg.OnPressure = func() {
 			if p.recordCleaner != nil {
@@ -754,22 +867,23 @@ func (p *Core) createResources(initial bool) error {
 		}
 
 		p.pathManager = &pathManager{
-			logLevel:          currentConf.LogLevel,
-			dumpPackets:       currentConf.DumpPackets,
-			rtspAddress:       currentConf.RTSPAddress,
-			readTimeout:       currentConf.ReadTimeout,
-			writeTimeout:      currentConf.WriteTimeout,
-			writeQueueSize:    currentConf.WriteQueueSize,
-			udpReadBufferSize: currentConf.UDPReadBufferSize,
-			udpMaxPayloadSize: currentConf.UDPMaxPayloadSize,
-			rtpMaxPayloadSize: rtpMaxPayloadSize,
-			supportsIPv6:      p.supportsIPv6,
-			pathConfs:         currentConf.Paths,
-			authManager:       p.authManager,
-			externalCmdPool:   p.externalCmdPool,
-			metrics:           p.metrics,
-			storage:           p.storageReg,
-			parent:            p,
+			logLevel:           p.conf.LogLevel,
+			dumpPackets:        p.conf.DumpPackets,
+			rtspAddress:        p.conf.RTSPAddress,
+			readTimeout:        p.conf.ReadTimeout,
+			writeTimeout:       p.conf.WriteTimeout,
+			writeQueueSize:     p.conf.WriteQueueSize,
+			udpReadBufferSize:  p.conf.UDPReadBufferSize,
+			udpWriteBufferSize: p.conf.UDPWriteBufferSize,
+			udpMaxPayloadSize:  p.conf.UDPMaxPayloadSize,
+			rtspEncryption:     p.conf.RTSPEncryption,
+			supportsIPv6:       p.supportsIPv6,
+			pathConfs:          p.conf.Paths,
+			authManager:        p.authManager,
+			externalCmdPool:    p.externalCmdPool,
+			metrics:            p.metrics,
+			storage:            p.storageReg,
+			parent:             p,
 			kickRecordCleanerFn: func() {
 				if p.recordCleaner != nil {
 					p.recordCleaner.Kick()
@@ -785,38 +899,40 @@ func (p *Core) createResources(initial bool) error {
 		}
 	}
 
-	if currentConf.RTSP &&
-		(currentConf.RTSPEncryption == conf.EncryptionNo ||
-			currentConf.RTSPEncryption == conf.EncryptionOptional) &&
+	if p.conf.RTSP &&
+		(p.conf.RTSPEncryption == conf.EncryptionNo ||
+			p.conf.RTSPEncryption == conf.EncryptionOptional) &&
 		p.rtspServer == nil {
-		udpReadBufferSize := currentConf.UDPReadBufferSize
-		if currentConf.RTSPUDPReadBufferSize != nil {
-			udpReadBufferSize = *currentConf.RTSPUDPReadBufferSize
+		udpReadBufferSize := p.conf.UDPReadBufferSize
+		if p.conf.RTSPUDPReadBufferSize != nil {
+			udpReadBufferSize = *p.conf.RTSPUDPReadBufferSize
 		}
 
 		i := &rtsp.Server{
-			Address:             currentConf.RTSPAddress,
-			AuthMethods:         currentConf.RTSPAuthMethods.ToAuthMethods(),
-			DumpPackets:         currentConf.DumpPackets,
+			Address:             p.conf.RTSPAddress,
+			AuthMethods:         p.conf.RTSPAuthMethods.ToAuthMethods(),
+			DumpPackets:         p.conf.DumpPackets,
 			UDPReadBufferSize:   udpReadBufferSize,
-			ReadTimeout:         currentConf.ReadTimeout,
-			WriteTimeout:        currentConf.WriteTimeout,
-			WriteQueueSize:      currentConf.WriteQueueSize,
-			RTSPTransports:      currentConf.RTSPTransports,
-			RTPAddress:          currentConf.RTPAddress,
-			RTCPAddress:         currentConf.RTCPAddress,
-			MulticastIPRange:    currentConf.MulticastIPRange,
-			MulticastRTPPort:    currentConf.MulticastRTPPort,
-			MulticastRTCPPort:   currentConf.MulticastRTCPPort,
+			UDPWriteBufferSize:  p.conf.UDPWriteBufferSize,
+			UDPMaxPayloadSize:   p.conf.UDPMaxPayloadSize,
+			ReadTimeout:         p.conf.ReadTimeout,
+			WriteTimeout:        p.conf.WriteTimeout,
+			WriteQueueSize:      p.conf.WriteQueueSize,
+			RTSPTransports:      p.conf.RTSPTransports,
+			RTPAddress:          p.conf.RTPAddress,
+			RTCPAddress:         p.conf.RTCPAddress,
+			MulticastIPRange:    p.conf.MulticastIPRange,
+			MulticastRTPPort:    p.conf.MulticastRTPPort,
+			MulticastRTCPPort:   p.conf.MulticastRTCPPort,
 			Encryption:          false,
 			ServerCert:          "",
 			ServerKey:           "",
-			RTSPAddress:         currentConf.RTSPAddress,
-			TrustedProxies:      currentConf.RTSPTrustedProxies,
-			Transports:          currentConf.RTSPTransports,
-			RunOnConnect:        currentConf.RunOnConnect,
-			RunOnConnectRestart: currentConf.RunOnConnectRestart,
-			RunOnDisconnect:     currentConf.RunOnDisconnect,
+			RTSPAddress:         p.conf.RTSPAddress,
+			TrustedProxies:      p.conf.RTSPTrustedProxies,
+			Transports:          p.conf.RTSPTransports,
+			RunOnConnect:        p.conf.RunOnConnect,
+			RunOnConnectRestart: p.conf.RunOnConnectRestart,
+			RunOnDisconnect:     p.conf.RunOnDisconnect,
 			ExternalCmdPool:     p.externalCmdPool,
 			Metrics:             p.metrics,
 			PathManager:         p.pathManager,
@@ -829,38 +945,40 @@ func (p *Core) createResources(initial bool) error {
 		p.rtspServer = i
 	}
 
-	if currentConf.RTSP &&
-		(currentConf.RTSPEncryption == conf.EncryptionStrict ||
-			currentConf.RTSPEncryption == conf.EncryptionOptional) &&
+	if p.conf.RTSP &&
+		(p.conf.RTSPEncryption == conf.EncryptionStrict ||
+			p.conf.RTSPEncryption == conf.EncryptionOptional) &&
 		p.rtspsServer == nil {
-		udpReadBufferSize := currentConf.UDPReadBufferSize
-		if currentConf.RTSPUDPReadBufferSize != nil {
-			udpReadBufferSize = *currentConf.RTSPUDPReadBufferSize
+		udpReadBufferSize := p.conf.UDPReadBufferSize
+		if p.conf.RTSPUDPReadBufferSize != nil {
+			udpReadBufferSize = *p.conf.RTSPUDPReadBufferSize
 		}
 
 		i := &rtsp.Server{
-			Address:             currentConf.RTSPSAddress,
-			AuthMethods:         currentConf.RTSPAuthMethods.ToAuthMethods(),
-			DumpPackets:         currentConf.DumpPackets,
+			Address:             p.conf.RTSPSAddress,
+			AuthMethods:         p.conf.RTSPAuthMethods.ToAuthMethods(),
+			DumpPackets:         p.conf.DumpPackets,
 			UDPReadBufferSize:   udpReadBufferSize,
-			ReadTimeout:         currentConf.ReadTimeout,
-			WriteTimeout:        currentConf.WriteTimeout,
-			WriteQueueSize:      currentConf.WriteQueueSize,
-			RTSPTransports:      currentConf.RTSPTransports,
-			RTPAddress:          currentConf.SRTPAddress,
-			RTCPAddress:         currentConf.SRTCPAddress,
-			MulticastIPRange:    currentConf.MulticastIPRange,
-			MulticastRTPPort:    currentConf.MulticastSRTPPort,
-			MulticastRTCPPort:   currentConf.MulticastSRTCPPort,
+			UDPWriteBufferSize:  p.conf.UDPWriteBufferSize,
+			UDPMaxPayloadSize:   p.conf.UDPMaxPayloadSize,
+			ReadTimeout:         p.conf.ReadTimeout,
+			WriteTimeout:        p.conf.WriteTimeout,
+			WriteQueueSize:      p.conf.WriteQueueSize,
+			RTSPTransports:      p.conf.RTSPTransports,
+			RTPAddress:          p.conf.SRTPAddress,
+			RTCPAddress:         p.conf.SRTCPAddress,
+			MulticastIPRange:    p.conf.MulticastIPRange,
+			MulticastRTPPort:    p.conf.MulticastSRTPPort,
+			MulticastRTCPPort:   p.conf.MulticastSRTCPPort,
 			Encryption:          true,
-			ServerCert:          currentConf.RTSPServerCert,
-			ServerKey:           currentConf.RTSPServerKey,
-			RTSPAddress:         currentConf.RTSPAddress,
-			TrustedProxies:      currentConf.RTSPTrustedProxies,
-			Transports:          currentConf.RTSPTransports,
-			RunOnConnect:        currentConf.RunOnConnect,
-			RunOnConnectRestart: currentConf.RunOnConnectRestart,
-			RunOnDisconnect:     currentConf.RunOnDisconnect,
+			ServerCert:          p.conf.RTSPServerCert,
+			ServerKey:           p.conf.RTSPServerKey,
+			RTSPAddress:         p.conf.RTSPAddress,
+			TrustedProxies:      p.conf.RTSPTrustedProxies,
+			Transports:          p.conf.RTSPTransports,
+			RunOnConnect:        p.conf.RunOnConnect,
+			RunOnConnectRestart: p.conf.RunOnConnectRestart,
+			RunOnDisconnect:     p.conf.RunOnDisconnect,
 			ExternalCmdPool:     p.externalCmdPool,
 			Metrics:             p.metrics,
 			PathManager:         p.pathManager,
@@ -873,23 +991,23 @@ func (p *Core) createResources(initial bool) error {
 		p.rtspsServer = i
 	}
 
-	if currentConf.RTMP &&
-		(currentConf.RTMPEncryption == conf.EncryptionNo ||
-			currentConf.RTMPEncryption == conf.EncryptionOptional) &&
+	if p.conf.RTMP &&
+		(p.conf.RTMPEncryption == conf.EncryptionNo ||
+			p.conf.RTMPEncryption == conf.EncryptionOptional) &&
 		p.rtmpServer == nil {
 		i := &rtmp.Server{
-			Address:             currentConf.RTMPAddress,
-			DumpPackets:         currentConf.DumpPackets,
-			ReadTimeout:         currentConf.ReadTimeout,
-			WriteTimeout:        currentConf.WriteTimeout,
+			Address:             p.conf.RTMPAddress,
+			DumpPackets:         p.conf.DumpPackets,
+			ReadTimeout:         p.conf.ReadTimeout,
+			WriteTimeout:        p.conf.WriteTimeout,
 			Encryption:          false,
 			ServerCert:          "",
 			ServerKey:           "",
-			RTSPAddress:         currentConf.RTSPAddress,
-			TrustedProxies:      currentConf.RTMPTrustedProxies,
-			RunOnConnect:        currentConf.RunOnConnect,
-			RunOnConnectRestart: currentConf.RunOnConnectRestart,
-			RunOnDisconnect:     currentConf.RunOnDisconnect,
+			RTSPAddress:         p.conf.RTSPAddress,
+			TrustedProxies:      p.conf.RTMPTrustedProxies,
+			RunOnConnect:        p.conf.RunOnConnect,
+			RunOnConnectRestart: p.conf.RunOnConnectRestart,
+			RunOnDisconnect:     p.conf.RunOnDisconnect,
 			ExternalCmdPool:     p.externalCmdPool,
 			Metrics:             p.metrics,
 			PathManager:         p.pathManager,
@@ -902,23 +1020,23 @@ func (p *Core) createResources(initial bool) error {
 		p.rtmpServer = i
 	}
 
-	if currentConf.RTMP &&
-		(currentConf.RTMPEncryption == conf.EncryptionStrict ||
-			currentConf.RTMPEncryption == conf.EncryptionOptional) &&
+	if p.conf.RTMP &&
+		(p.conf.RTMPEncryption == conf.EncryptionStrict ||
+			p.conf.RTMPEncryption == conf.EncryptionOptional) &&
 		p.rtmpsServer == nil {
 		i := &rtmp.Server{
-			Address:             currentConf.RTMPSAddress,
-			ReadTimeout:         currentConf.ReadTimeout,
-			WriteTimeout:        currentConf.WriteTimeout,
+			Address:             p.conf.RTMPSAddress,
+			ReadTimeout:         p.conf.ReadTimeout,
+			WriteTimeout:        p.conf.WriteTimeout,
 			Encryption:          true,
-			ServerCert:          currentConf.RTMPServerCert,
-			ServerKey:           currentConf.RTMPServerKey,
-			DumpPackets:         currentConf.DumpPackets,
-			RTSPAddress:         currentConf.RTSPAddress,
-			TrustedProxies:      currentConf.RTMPTrustedProxies,
-			RunOnConnect:        currentConf.RunOnConnect,
-			RunOnConnectRestart: currentConf.RunOnConnectRestart,
-			RunOnDisconnect:     currentConf.RunOnDisconnect,
+			ServerCert:          p.conf.RTMPServerCert,
+			ServerKey:           p.conf.RTMPServerKey,
+			DumpPackets:         p.conf.DumpPackets,
+			RTSPAddress:         p.conf.RTSPAddress,
+			TrustedProxies:      p.conf.RTMPTrustedProxies,
+			RunOnConnect:        p.conf.RunOnConnect,
+			RunOnConnectRestart: p.conf.RunOnConnectRestart,
+			RunOnDisconnect:     p.conf.RunOnDisconnect,
 			ExternalCmdPool:     p.externalCmdPool,
 			Metrics:             p.metrics,
 			PathManager:         p.pathManager,
@@ -931,26 +1049,26 @@ func (p *Core) createResources(initial bool) error {
 		p.rtmpsServer = i
 	}
 
-	if currentConf.HLS &&
+	if p.conf.HLS &&
 		p.hlsServer == nil {
 		i := &hls.Server{
-			Address:         currentConf.HLSAddress,
-			DumpPackets:     currentConf.DumpPackets,
-			Encryption:      currentConf.HLSEncryption,
-			ServerKey:       currentConf.HLSServerKey,
-			ServerCert:      currentConf.HLSServerCert,
-			AllowOrigins:    currentConf.HLSAllowOrigins,
-			TrustedProxies:  currentConf.HLSTrustedProxies,
-			AlwaysRemux:     currentConf.HLSAlwaysRemux,
-			SegmentCount:    currentConf.HLSSegmentCount,
-			SegmentDuration: currentConf.HLSSegmentDuration,
-			PartDuration:    currentConf.HLSPartDuration,
-			SegmentMaxSize:  currentConf.HLSSegmentMaxSize,
-			Directory:       currentConf.HLSDirectory,
-			CDNSecret:       currentConf.HLSCDNSecret,
-			ReadTimeout:     currentConf.ReadTimeout,
-			WriteTimeout:    currentConf.WriteTimeout,
-			MuxerCloseAfter: currentConf.HLSMuxerCloseAfter,
+			Address:         p.conf.HLSAddress,
+			DumpPackets:     p.conf.DumpPackets,
+			Encryption:      p.conf.HLSEncryption,
+			ServerKey:       p.conf.HLSServerKey,
+			ServerCert:      p.conf.HLSServerCert,
+			AllowOrigins:    p.conf.HLSAllowOrigins,
+			TrustedProxies:  p.conf.HLSTrustedProxies,
+			AlwaysRemux:     p.conf.HLSAlwaysRemux,
+			SegmentCount:    p.conf.HLSSegmentCount,
+			SegmentDuration: p.conf.HLSSegmentDuration,
+			PartDuration:    p.conf.HLSPartDuration,
+			SegmentMaxSize:  p.conf.HLSSegmentMaxSize,
+			Directory:       p.conf.HLSDirectory,
+			CDNSecret:       p.conf.HLSCDNSecret,
+			ReadTimeout:     p.conf.ReadTimeout,
+			WriteTimeout:    p.conf.WriteTimeout,
+			MuxerCloseAfter: p.conf.HLSMuxerCloseAfter,
 			ExternalCmdPool: p.externalCmdPool,
 			Metrics:         p.metrics,
 			PathManager:     p.pathManager,
@@ -966,33 +1084,36 @@ func (p *Core) createResources(initial bool) error {
 		}
 	}
 
-	if currentConf.WebRTC &&
+	if p.conf.WebRTC &&
 		p.webRTCServer == nil {
 		i := &webrtc.Server{
-			Address:               currentConf.WebRTCAddress,
-			DumpPackets:           currentConf.DumpPackets,
-			Encryption:            currentConf.WebRTCEncryption,
-			ServerKey:             currentConf.WebRTCServerKey,
-			ServerCert:            currentConf.WebRTCServerCert,
-			AllowOrigins:          currentConf.WebRTCAllowOrigins,
-			TrustedProxies:        currentConf.WebRTCTrustedProxies,
-			ReadTimeout:           currentConf.ReadTimeout,
-			WriteTimeout:          currentConf.WriteTimeout,
-			UDPReadBufferSize:     currentConf.UDPReadBufferSize,
-			LocalUDPAddress:       currentConf.WebRTCLocalUDPAddress,
-			LocalTCPAddress:       currentConf.WebRTCLocalTCPAddress,
-			SupportsIPv6:          p.supportsIPv6,
-			IPsFromInterfaces:     currentConf.WebRTCIPsFromInterfaces,
-			IPsFromInterfacesList: currentConf.WebRTCIPsFromInterfacesList,
-			AdditionalHosts:       currentConf.WebRTCAdditionalHosts,
-			ICEServers:            currentConf.WebRTCICEServers2,
-			STUNGatherTimeout:     currentConf.WebRTCSTUNGatherTimeout,
-			HandshakeTimeout:      currentConf.WebRTCHandshakeTimeout,
-			TrackGatherTimeout:    currentConf.WebRTCTrackGatherTimeout,
-			ExternalCmdPool:       p.externalCmdPool,
-			Metrics:               p.metrics,
-			PathManager:           p.pathManager,
-			Parent:                p,
+			Address:                      p.conf.WebRTCAddress,
+			DumpPackets:                  p.conf.DumpPackets,
+			Encryption:                   p.conf.WebRTCEncryption,
+			ServerKey:                    p.conf.WebRTCServerKey,
+			ServerCert:                   p.conf.WebRTCServerCert,
+			AllowOrigins:                 p.conf.WebRTCAllowOrigins,
+			TrustedProxies:               p.conf.WebRTCTrustedProxies,
+			ReadTimeout:                  p.conf.ReadTimeout,
+			WriteTimeout:                 p.conf.WriteTimeout,
+			UDPReadBufferSize:            p.conf.UDPReadBufferSize,
+			UDPWriteBufferSize:           p.conf.UDPWriteBufferSize,
+			LocalUDPAddress:              p.conf.WebRTCLocalUDPAddress,
+			LocalTCPAddress:              p.conf.WebRTCLocalTCPAddress,
+			SupportsIPv6:                 p.supportsIPv6,
+			UDPMaxPayloadSize:            p.conf.UDPMaxPayloadSize,
+			IPsFromInterfaces:            p.conf.WebRTCIPsFromInterfaces,
+			IPsFromInterfacesList:        p.conf.WebRTCIPsFromInterfacesList,
+			IPsFromInterfacesExcludeList: p.conf.WebRTCIPsFromInterfacesExcludeList,
+			AdditionalHosts:              p.conf.WebRTCAdditionalHosts,
+			ICEServers:                   p.conf.WebRTCICEServers2Computed,
+			STUNGatherTimeout:            p.conf.WebRTCSTUNGatherTimeout,
+			HandshakeTimeout:             p.conf.WebRTCHandshakeTimeout,
+			TrackGatherTimeout:           p.conf.WebRTCTrackGatherTimeout,
+			ExternalCmdPool:              p.externalCmdPool,
+			Metrics:                      p.metrics,
+			PathManager:                  p.pathManager,
+			Parent:                       p,
 		}
 		err = i.Initialize()
 		if err != nil {
@@ -1004,18 +1125,21 @@ func (p *Core) createResources(initial bool) error {
 		}
 	}
 
-	if currentConf.SRT &&
+	if p.conf.SRT &&
 		p.srtServer == nil {
 		i := &srt.Server{
-			Address:             currentConf.SRTAddress,
-			RTSPAddress:         currentConf.RTSPAddress,
-			ReadTimeout:         currentConf.ReadTimeout,
-			WriteTimeout:        currentConf.WriteTimeout,
-			UDPMaxPayloadSize:   currentConf.UDPMaxPayloadSize,
-			UDPReadBufferSize:   currentConf.UDPReadBufferSize,
-			RunOnConnect:        currentConf.RunOnConnect,
-			RunOnConnectRestart: currentConf.RunOnConnectRestart,
-			RunOnDisconnect:     currentConf.RunOnDisconnect,
+			Address:             p.conf.SRTAddress,
+			MinLatency:          p.conf.SRTMinLatency,
+			RTSPAddress:         p.conf.RTSPAddress,
+			ReadTimeout:         p.conf.ReadTimeout,
+			WriteTimeout:        p.conf.WriteTimeout,
+			UDPMaxPayloadSize:   p.conf.UDPMaxPayloadSize,
+			DumpPackets:         p.conf.DumpPackets,
+			UDPReadBufferSize:   p.conf.UDPReadBufferSize,
+			UDPWriteBufferSize:  p.conf.UDPWriteBufferSize,
+			RunOnConnect:        p.conf.RunOnConnect,
+			RunOnConnectRestart: p.conf.RunOnConnectRestart,
+			RunOnDisconnect:     p.conf.RunOnDisconnect,
 			ExternalCmdPool:     p.externalCmdPool,
 			Metrics:             p.metrics,
 			PathManager:         p.pathManager,
@@ -1028,22 +1152,24 @@ func (p *Core) createResources(initial bool) error {
 		p.srtServer = i
 	}
 
-	if currentConf.MoQ &&
+	if p.conf.MoQ &&
 		p.moqServer == nil {
 		i := &moq.Server{
-			HTTP2Address:      currentConf.MoQHTTP2Address,
-			HTTP3Address:      currentConf.MoQHTTP3Address,
-			QUICAddress:       currentConf.MoQQUICAddress,
-			ServerKey:         currentConf.MoQServerKey,
-			ServerCert:        currentConf.MoQServerCert,
-			AllowOrigins:      currentConf.MoQAllowOrigins,
-			TrustedProxies:    currentConf.MoQTrustedProxies,
-			UDPReadBufferSize: currentConf.UDPReadBufferSize,
-			ReadTimeout:       currentConf.ReadTimeout,
-			WriteTimeout:      currentConf.WriteTimeout,
-			PathManager:       p.pathManager,
-			Metrics:           p.metrics,
-			Parent:            p,
+			HTTP2Address:       p.conf.MoQHTTP2Address,
+			HTTP3Address:       p.conf.MoQHTTP3Address,
+			QUICAddress:        p.conf.MoQQUICAddress,
+			ServerKey:          p.conf.MoQServerKey,
+			ServerCert:         p.conf.MoQServerCert,
+			AllowOrigins:       p.conf.MoQAllowOrigins,
+			TrustedProxies:     p.conf.MoQTrustedProxies,
+			UDPReadBufferSize:  p.conf.UDPReadBufferSize,
+			UDPWriteBufferSize: p.conf.UDPWriteBufferSize,
+			UDPMaxPayloadSize:  p.conf.UDPMaxPayloadSize,
+			ReadTimeout:        p.conf.ReadTimeout,
+			WriteTimeout:       p.conf.WriteTimeout,
+			PathManager:        p.pathManager,
+			Metrics:            p.metrics,
+			Parent:             p,
 		}
 		err = i.Initialize()
 		if err != nil {
@@ -1052,11 +1178,11 @@ func (p *Core) createResources(initial bool) error {
 		p.moqServer = i
 	}
 
-	if currentConf.API {
+	if p.conf.API {
 		if p.sysMetrics == nil {
 			i := &sysmetrics.Collector{
 				Interval:    time.Second,
-				RecordPaths: sysmetrics.RecordDirs(currentConf.PathDefaults.RecordPath, currentConf.Paths),
+				RecordPaths: sysmetrics.RecordDirs(p.conf.PathDefaults.RecordPath, p.conf.Paths),
 				DiskHealth: func(path string) (bool, string) {
 					if p.storageReg == nil {
 						return true, ""
@@ -1073,24 +1199,24 @@ func (p *Core) createResources(initial bool) error {
 			}
 			p.sysMetrics = i
 		} else {
-			p.sysMetrics.SetRecordPaths(sysmetrics.RecordDirs(currentConf.PathDefaults.RecordPath, currentConf.Paths))
+			p.sysMetrics.SetRecordPaths(sysmetrics.RecordDirs(p.conf.PathDefaults.RecordPath, p.conf.Paths))
 		}
 	}
 
-	if currentConf.API &&
+	if p.conf.API &&
 		p.api == nil {
 		i := &api.API{
 			Version:        string(version),
 			Started:        started,
-			Address:        currentConf.APIAddress,
-			DumpPackets:    currentConf.DumpPackets,
-			Encryption:     currentConf.APIEncryption,
-			ServerKey:      currentConf.APIServerKey,
-			ServerCert:     currentConf.APIServerCert,
-			AllowOrigins:   currentConf.APIAllowOrigins,
-			TrustedProxies: currentConf.APITrustedProxies,
-			ReadTimeout:    currentConf.ReadTimeout,
-			WriteTimeout:   currentConf.WriteTimeout,
+			Address:        p.conf.APIAddress,
+			DumpPackets:    p.conf.DumpPackets,
+			Encryption:     p.conf.APIEncryption,
+			ServerKey:      p.conf.APIServerKey,
+			ServerCert:     p.conf.APIServerCert,
+			AllowOrigins:   optionalAllowOrigins(p.conf.APIAllowOrigins),
+			TrustedProxies: p.conf.APITrustedProxies,
+			ReadTimeout:    p.conf.ReadTimeout,
+			WriteTimeout:   p.conf.WriteTimeout,
 			AuthManager:    p.authManager,
 			PathManager:    p.pathManager,
 			RTSPServer:     p.rtspServer,
@@ -1113,131 +1239,131 @@ func (p *Core) createResources(initial bool) error {
 		p.api = i
 	}
 
-	if currentConf.Onvif && p.onvifService == nil {
+	if p.conf.Onvif && p.onvifService == nil {
 		p.onvifService = &onvif.Service{
 			Parent: p,
 			Pool:   p.externalCmdPool,
 		}
-		p.onvifService.Start(currentConf)
+		p.onvifService.Start(p.conf)
 	}
 	if p.api != nil && p.onvifService != nil {
 		p.api.SetOnvif(p.onvifService)
 	}
 
 	if initial && p.confPath != "" {
-		if _, err = os.Stat(p.confPath); err == nil {
-			cf := &confwatcher.ConfWatcher{FilePath: p.confPath}
-			err = cf.Initialize()
-			if err != nil {
-				return err
-			}
-			p.confWatcher = cf
+		cf := &confwatcher.ConfWatcher{FilePath: p.confPath}
+		err = cf.Initialize()
+		if err != nil {
+			return err
 		}
+		p.confWatcher = cf
 	}
 
 	return nil
 }
 
-func (p *Core) closeResources(newConf *conf.Conf) {
-	p.closeResourcesFrom(p.conf.Load(), newConf)
-}
-
-func (p *Core) closeResourcesFrom(currentConf *conf.Conf, newConf *conf.Conf) {
-
-	closeLogger := newConf == nil ||
-		newConf.LogLevel != currentConf.LogLevel ||
-		!reflect.DeepEqual(newConf.LogDestinations, currentConf.LogDestinations) ||
-		newConf.LogFile != currentConf.LogFile ||
-		newConf.SysLogPrefix != currentConf.SysLogPrefix ||
-		newConf.LogStructured != currentConf.LogStructured
+func (p *Core) closeResources(newConf *conf.Conf) error {
+	// the logger cannot be closed unless Core is closing,
+	// because externalCmdPool is not closed unless Core is closing and that is using the logger.
+	if newConf != nil && (newConf.LogLevel != p.conf.LogLevel ||
+		!reflect.DeepEqual(newConf.LogDestinations, p.conf.LogDestinations) ||
+		newConf.LogFile != p.conf.LogFile ||
+		newConf.SysLogPrefix != p.conf.SysLogPrefix ||
+		newConf.LogStructured != p.conf.LogStructured) {
+		p.logger.Level = logger.Level(newConf.LogLevel)
+		p.logger.Destinations = newConf.LogDestinations.ToDestinations()
+		p.logger.Structured = newConf.LogStructured
+		p.logger.File = newConf.LogFile
+		p.logger.SysLogPrefix = newConf.SysLogPrefix
+		err := p.logger.Reload()
+		if err != nil {
+			return err
+		}
+	}
 
 	closeAuthManager := newConf == nil ||
-		newConf.AuthMethod != currentConf.AuthMethod ||
-		newConf.AuthHTTPAddress != currentConf.AuthHTTPAddress ||
-		newConf.AuthHTTPFingerprint != currentConf.AuthHTTPFingerprint ||
-		!reflect.DeepEqual(newConf.AuthHTTPExclude, currentConf.AuthHTTPExclude) ||
-		newConf.AuthJWTJWKS != currentConf.AuthJWTJWKS ||
-		newConf.AuthJWTJWKSFingerprint != currentConf.AuthJWTJWKSFingerprint ||
-		newConf.AuthJWTClaimKey != currentConf.AuthJWTClaimKey ||
-		!reflect.DeepEqual(newConf.AuthJWTExclude, currentConf.AuthJWTExclude) ||
-		!reflect.DeepEqual(newConf.AuthJWTInHTTPQuery, currentConf.AuthJWTInHTTPQuery) ||
-		newConf.AuthJWTIssuer != currentConf.AuthJWTIssuer ||
-		newConf.AuthJWTAudience != currentConf.AuthJWTAudience ||
-		newConf.ReadTimeout != currentConf.ReadTimeout
-	if !closeAuthManager && !reflect.DeepEqual(newConf.AuthInternalUsers, currentConf.AuthInternalUsers) {
-		p.authManager.ReloadInternalUsers(newConf.AuthInternalUsers)
+		newConf.AuthMethod != p.conf.AuthMethod ||
+		newConf.AuthHTTPAddress != p.conf.AuthHTTPAddress ||
+		newConf.AuthHTTPFingerprint != p.conf.AuthHTTPFingerprint ||
+		!reflect.DeepEqual(newConf.AuthHTTPExclude, p.conf.AuthHTTPExclude) ||
+		newConf.AuthJWTJWKS != p.conf.AuthJWTJWKS ||
+		newConf.AuthJWTJWKSFingerprint != p.conf.AuthJWTJWKSFingerprint ||
+		newConf.AuthJWTClaimKey != p.conf.AuthJWTClaimKey ||
+		!reflect.DeepEqual(newConf.AuthJWTExclude, p.conf.AuthJWTExclude) ||
+		!reflect.DeepEqual(newConf.AuthJWTInHTTPQuery, p.conf.AuthJWTInHTTPQuery) ||
+		newConf.AuthJWTIssuer != p.conf.AuthJWTIssuer ||
+		newConf.AuthJWTAudience != p.conf.AuthJWTAudience ||
+		newConf.ReadTimeout != p.conf.ReadTimeout
+	if !closeAuthManager && !reflect.DeepEqual(newConf.AuthInternalUsersComputed, p.conf.AuthInternalUsersComputed) {
+		p.authManager.ReloadInternalUsers(newConf.AuthInternalUsersComputed)
 	}
 
 	closeMetrics := newConf == nil ||
-		newConf.Metrics != currentConf.Metrics ||
-		newConf.MetricsAddress != currentConf.MetricsAddress ||
-		newConf.MetricsEncryption != currentConf.MetricsEncryption ||
-		newConf.MetricsServerKey != currentConf.MetricsServerKey ||
-		newConf.MetricsServerCert != currentConf.MetricsServerCert ||
-		!slices.Equal(newConf.MetricsAllowOrigins, currentConf.MetricsAllowOrigins) ||
-		!reflect.DeepEqual(newConf.MetricsTrustedProxies, currentConf.MetricsTrustedProxies) ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		closeAuthManager ||
-		closeLogger
+		newConf.Metrics != p.conf.Metrics ||
+		newConf.MetricsAddress != p.conf.MetricsAddress ||
+		newConf.MetricsEncryption != p.conf.MetricsEncryption ||
+		newConf.MetricsServerKey != p.conf.MetricsServerKey ||
+		newConf.MetricsServerCert != p.conf.MetricsServerCert ||
+		!slices.Equal(optionalAllowOrigins(newConf.MetricsAllowOrigins), optionalAllowOrigins(p.conf.MetricsAllowOrigins)) ||
+		!reflect.DeepEqual(newConf.MetricsTrustedProxies, p.conf.MetricsTrustedProxies) ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		closeAuthManager
 
 	closePPROF := newConf == nil ||
-		newConf.PPROF != currentConf.PPROF ||
-		newConf.PPROFAddress != currentConf.PPROFAddress ||
-		newConf.PPROFEncryption != currentConf.PPROFEncryption ||
-		newConf.PPROFServerKey != currentConf.PPROFServerKey ||
-		newConf.PPROFServerCert != currentConf.PPROFServerCert ||
-		!slices.Equal(newConf.PPROFAllowOrigins, currentConf.PPROFAllowOrigins) ||
-		!reflect.DeepEqual(newConf.PPROFTrustedProxies, currentConf.PPROFTrustedProxies) ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		closeAuthManager ||
-		closeLogger
+		newConf.PPROF != p.conf.PPROF ||
+		newConf.PPROFAddress != p.conf.PPROFAddress ||
+		newConf.PPROFEncryption != p.conf.PPROFEncryption ||
+		newConf.PPROFServerKey != p.conf.PPROFServerKey ||
+		newConf.PPROFServerCert != p.conf.PPROFServerCert ||
+		!slices.Equal(optionalAllowOrigins(newConf.PPROFAllowOrigins), optionalAllowOrigins(p.conf.PPROFAllowOrigins)) ||
+		!reflect.DeepEqual(newConf.PPROFTrustedProxies, p.conf.PPROFTrustedProxies) ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		closeAuthManager
 
 	closeRecorderCleaner := newConf == nil ||
-		needsRecordCleaner(newConf.Paths, newConf.Storages) != needsRecordCleaner(currentConf.Paths, currentConf.Storages) ||
-		closeLogger
+		needsRecordCleaner(newConf.Paths, newConf.Storages) != needsRecordCleaner(p.conf.Paths, p.conf.Storages)
 	if !closeRecorderCleaner && p.recordCleaner != nil {
-		if !reflect.DeepEqual(newConf.Paths, currentConf.Paths) {
+		if !reflect.DeepEqual(newConf.Paths, p.conf.Paths) {
 			p.recordCleaner.ReloadPathConfs(newConf.Paths)
 		}
-		if !reflect.DeepEqual(newConf.Storages, currentConf.Storages) {
+		if !reflect.DeepEqual(newConf.Storages, p.conf.Storages) {
 			p.recordCleaner.ReloadStorages(newConf.Storages)
 		}
 	}
 
 	closePlaybackServer := newConf == nil ||
-		newConf.Playback != currentConf.Playback ||
-		newConf.PlaybackAddress != currentConf.PlaybackAddress ||
-		newConf.PlaybackEncryption != currentConf.PlaybackEncryption ||
-		newConf.PlaybackServerKey != currentConf.PlaybackServerKey ||
-		newConf.PlaybackServerCert != currentConf.PlaybackServerCert ||
-		!slices.Equal(newConf.PlaybackAllowOrigins, currentConf.PlaybackAllowOrigins) ||
-		!reflect.DeepEqual(newConf.PlaybackTrustedProxies, currentConf.PlaybackTrustedProxies) ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		closeAuthManager ||
-		closeLogger
-	if !closePlaybackServer && p.playbackServer != nil && !reflect.DeepEqual(newConf.Paths, currentConf.Paths) {
+		newConf.Playback != p.conf.Playback ||
+		newConf.PlaybackAddress != p.conf.PlaybackAddress ||
+		newConf.PlaybackEncryption != p.conf.PlaybackEncryption ||
+		newConf.PlaybackServerKey != p.conf.PlaybackServerKey ||
+		newConf.PlaybackServerCert != p.conf.PlaybackServerCert ||
+		!slices.Equal(newConf.PlaybackAllowOrigins, p.conf.PlaybackAllowOrigins) ||
+		!reflect.DeepEqual(newConf.PlaybackTrustedProxies, p.conf.PlaybackTrustedProxies) ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		closeAuthManager
+	if !closePlaybackServer && p.playbackServer != nil && !reflect.DeepEqual(newConf.Paths, p.conf.Paths) {
 		p.playbackServer.ReloadPathConfs(newConf.Paths)
 	}
 
 	closePathManager := newConf == nil ||
-		newConf.LogLevel != currentConf.LogLevel ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		newConf.RTSPAddress != currentConf.RTSPAddress ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.WriteQueueSize != currentConf.WriteQueueSize ||
-		newConf.UDPReadBufferSize != currentConf.UDPReadBufferSize ||
-		newConf.UDPMaxPayloadSize != currentConf.UDPMaxPayloadSize ||
-		newConf.RTSPEncryption != currentConf.RTSPEncryption ||
+		newConf.LogLevel != p.conf.LogLevel ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		newConf.RTSPAddress != p.conf.RTSPAddress ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.WriteQueueSize != p.conf.WriteQueueSize ||
+		newConf.UDPReadBufferSize != p.conf.UDPReadBufferSize ||
+		newConf.UDPWriteBufferSize != p.conf.UDPWriteBufferSize ||
+		newConf.UDPMaxPayloadSize != p.conf.UDPMaxPayloadSize ||
+		newConf.RTSPEncryption != p.conf.RTSPEncryption ||
 		closeMetrics ||
-		closeAuthManager ||
-		closeLogger
+		closeAuthManager
 	if !closePathManager && p.pathManager != nil {
 		if p.storageReg != nil {
 			p.storageReg.Reload(newConf.Storages)
@@ -1246,221 +1372,223 @@ func (p *Core) closeResourcesFrom(currentConf *conf.Conf, newConf *conf.Conf) {
 			p.pathManager.storage = p.storageReg
 		}
 	}
-	if !closePathManager && !reflect.DeepEqual(newConf.Paths, currentConf.Paths) {
+	if !closePathManager && !reflect.DeepEqual(newConf.Paths, p.conf.Paths) {
 		p.pathManager.ReloadPathConfs(newConf.Paths)
 	}
 
 	closeOnvif := newConf == nil ||
-		newConf.Onvif != currentConf.Onvif ||
-		newConf.OnvifDiscoveryTimeout != currentConf.OnvifDiscoveryTimeout ||
-		newConf.OnvifDiscoveryInterface != currentConf.OnvifDiscoveryInterface ||
-		newConf.OnvifProbeConcurrency != currentConf.OnvifProbeConcurrency ||
-		newConf.OnvifPullTimeout != currentConf.OnvifPullTimeout ||
-		newConf.OnvifMessageLimit != currentConf.OnvifMessageLimit ||
-		newConf.OnvifSubscriptionDuration != currentConf.OnvifSubscriptionDuration ||
-		newConf.OnvifRenewMargin != currentConf.OnvifRenewMargin ||
-		newConf.OnvifReconnectPause != currentConf.OnvifReconnectPause ||
-		newConf.OnvifEventQueue != currentConf.OnvifEventQueue ||
-		newConf.OnvifEventSyncEvery != currentConf.OnvifEventSyncEvery ||
-		newConf.RTSPAddress != currentConf.RTSPAddress
+		newConf.Onvif != p.conf.Onvif ||
+		newConf.OnvifDiscoveryTimeout != p.conf.OnvifDiscoveryTimeout ||
+		newConf.OnvifDiscoveryInterface != p.conf.OnvifDiscoveryInterface ||
+		newConf.OnvifProbeConcurrency != p.conf.OnvifProbeConcurrency ||
+		newConf.OnvifPullTimeout != p.conf.OnvifPullTimeout ||
+		newConf.OnvifMessageLimit != p.conf.OnvifMessageLimit ||
+		newConf.OnvifSubscriptionDuration != p.conf.OnvifSubscriptionDuration ||
+		newConf.OnvifRenewMargin != p.conf.OnvifRenewMargin ||
+		newConf.OnvifReconnectPause != p.conf.OnvifReconnectPause ||
+		newConf.OnvifEventQueue != p.conf.OnvifEventQueue ||
+		newConf.OnvifEventSyncEvery != p.conf.OnvifEventSyncEvery ||
+		newConf.RTSPAddress != p.conf.RTSPAddress
 	if !closeOnvif && p.onvifService != nil &&
-		(newConf.OnvifDebug != currentConf.OnvifDebug || !reflect.DeepEqual(newConf.Paths, currentConf.Paths)) {
+		(newConf.OnvifDebug != p.conf.OnvifDebug || !reflect.DeepEqual(newConf.Paths, p.conf.Paths)) {
 		p.onvifService.Reload(newConf)
 	}
 
 	closeRTSPServer := newConf == nil ||
-		newConf.RTSP != currentConf.RTSP ||
-		newConf.RTSPEncryption != currentConf.RTSPEncryption ||
-		newConf.RTSPAddress != currentConf.RTSPAddress ||
-		!reflect.DeepEqual(newConf.RTSPAuthMethods, currentConf.RTSPAuthMethods) ||
-		newConf.RTSPUDPReadBufferSize != currentConf.RTSPUDPReadBufferSize ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		newConf.UDPReadBufferSize != currentConf.UDPReadBufferSize ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.WriteQueueSize != currentConf.WriteQueueSize ||
-		newConf.RTPAddress != currentConf.RTPAddress ||
-		newConf.RTCPAddress != currentConf.RTCPAddress ||
-		newConf.MulticastIPRange != currentConf.MulticastIPRange ||
-		newConf.MulticastRTPPort != currentConf.MulticastRTPPort ||
-		newConf.MulticastRTCPPort != currentConf.MulticastRTCPPort ||
-		!reflect.DeepEqual(newConf.RTSPTransports, currentConf.RTSPTransports) ||
-		!reflect.DeepEqual(newConf.RTSPTrustedProxies, currentConf.RTSPTrustedProxies) ||
-		newConf.RunOnConnect != currentConf.RunOnConnect ||
-		newConf.RunOnConnectRestart != currentConf.RunOnConnectRestart ||
-		newConf.RunOnDisconnect != currentConf.RunOnDisconnect ||
+		newConf.RTSP != p.conf.RTSP ||
+		newConf.RTSPEncryption != p.conf.RTSPEncryption ||
+		newConf.RTSPAddress != p.conf.RTSPAddress ||
+		!reflect.DeepEqual(newConf.RTSPAuthMethods, p.conf.RTSPAuthMethods) ||
+		newConf.RTSPUDPReadBufferSize != p.conf.RTSPUDPReadBufferSize ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		newConf.UDPReadBufferSize != p.conf.UDPReadBufferSize ||
+		newConf.UDPWriteBufferSize != p.conf.UDPWriteBufferSize ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.WriteQueueSize != p.conf.WriteQueueSize ||
+		newConf.RTPAddress != p.conf.RTPAddress ||
+		newConf.RTCPAddress != p.conf.RTCPAddress ||
+		newConf.MulticastIPRange != p.conf.MulticastIPRange ||
+		newConf.MulticastRTPPort != p.conf.MulticastRTPPort ||
+		newConf.MulticastRTCPPort != p.conf.MulticastRTCPPort ||
+		!reflect.DeepEqual(newConf.RTSPTransports, p.conf.RTSPTransports) ||
+		!reflect.DeepEqual(newConf.RTSPTrustedProxies, p.conf.RTSPTrustedProxies) ||
+		newConf.RunOnConnect != p.conf.RunOnConnect ||
+		newConf.RunOnConnectRestart != p.conf.RunOnConnectRestart ||
+		newConf.RunOnDisconnect != p.conf.RunOnDisconnect ||
 		closeMetrics ||
-		closePathManager ||
-		closeLogger
+		closePathManager
 
 	closeRTSPSServer := newConf == nil ||
-		newConf.RTSP != currentConf.RTSP ||
-		newConf.RTSPEncryption != currentConf.RTSPEncryption ||
-		newConf.RTSPSAddress != currentConf.RTSPSAddress ||
-		!reflect.DeepEqual(newConf.RTSPAuthMethods, currentConf.RTSPAuthMethods) ||
-		newConf.RTSPUDPReadBufferSize != currentConf.RTSPUDPReadBufferSize ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		newConf.UDPReadBufferSize != currentConf.UDPReadBufferSize ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.WriteQueueSize != currentConf.WriteQueueSize ||
-		newConf.RTSPServerCert != currentConf.RTSPServerCert ||
-		newConf.RTSPServerKey != currentConf.RTSPServerKey ||
-		newConf.RTSPAddress != currentConf.RTSPAddress ||
-		!reflect.DeepEqual(newConf.RTSPTransports, currentConf.RTSPTransports) ||
-		!reflect.DeepEqual(newConf.RTSPTrustedProxies, currentConf.RTSPTrustedProxies) ||
-		newConf.RunOnConnect != currentConf.RunOnConnect ||
-		newConf.RunOnConnectRestart != currentConf.RunOnConnectRestart ||
-		newConf.RunOnDisconnect != currentConf.RunOnDisconnect ||
+		newConf.RTSP != p.conf.RTSP ||
+		newConf.RTSPEncryption != p.conf.RTSPEncryption ||
+		newConf.RTSPSAddress != p.conf.RTSPSAddress ||
+		!reflect.DeepEqual(newConf.RTSPAuthMethods, p.conf.RTSPAuthMethods) ||
+		newConf.RTSPUDPReadBufferSize != p.conf.RTSPUDPReadBufferSize ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		newConf.UDPReadBufferSize != p.conf.UDPReadBufferSize ||
+		newConf.UDPWriteBufferSize != p.conf.UDPWriteBufferSize ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.WriteQueueSize != p.conf.WriteQueueSize ||
+		newConf.RTSPServerCert != p.conf.RTSPServerCert ||
+		newConf.RTSPServerKey != p.conf.RTSPServerKey ||
+		newConf.RTSPAddress != p.conf.RTSPAddress ||
+		!reflect.DeepEqual(newConf.RTSPTransports, p.conf.RTSPTransports) ||
+		!reflect.DeepEqual(newConf.RTSPTrustedProxies, p.conf.RTSPTrustedProxies) ||
+		newConf.RunOnConnect != p.conf.RunOnConnect ||
+		newConf.RunOnConnectRestart != p.conf.RunOnConnectRestart ||
+		newConf.RunOnDisconnect != p.conf.RunOnDisconnect ||
 		closeMetrics ||
-		closePathManager ||
-		closeLogger
+		closePathManager
 
 	closeRTMPServer := newConf == nil ||
-		newConf.RTMP != currentConf.RTMP ||
-		newConf.RTMPEncryption != currentConf.RTMPEncryption ||
-		newConf.RTMPAddress != currentConf.RTMPAddress ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.RTSPAddress != currentConf.RTSPAddress ||
-		!reflect.DeepEqual(newConf.RTMPTrustedProxies, currentConf.RTMPTrustedProxies) ||
-		newConf.RunOnConnect != currentConf.RunOnConnect ||
-		newConf.RunOnConnectRestart != currentConf.RunOnConnectRestart ||
-		newConf.RunOnDisconnect != currentConf.RunOnDisconnect ||
+		newConf.RTMP != p.conf.RTMP ||
+		newConf.RTMPEncryption != p.conf.RTMPEncryption ||
+		newConf.RTMPAddress != p.conf.RTMPAddress ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.RTSPAddress != p.conf.RTSPAddress ||
+		!reflect.DeepEqual(newConf.RTMPTrustedProxies, p.conf.RTMPTrustedProxies) ||
+		newConf.RunOnConnect != p.conf.RunOnConnect ||
+		newConf.RunOnConnectRestart != p.conf.RunOnConnectRestart ||
+		newConf.RunOnDisconnect != p.conf.RunOnDisconnect ||
 		closeMetrics ||
-		closePathManager ||
-		closeLogger
+		closePathManager
 
 	closeRTMPSServer := newConf == nil ||
-		newConf.RTMP != currentConf.RTMP ||
-		newConf.RTMPEncryption != currentConf.RTMPEncryption ||
-		newConf.RTMPSAddress != currentConf.RTMPSAddress ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.RTMPServerCert != currentConf.RTMPServerCert ||
-		newConf.RTMPServerKey != currentConf.RTMPServerKey ||
-		newConf.RTSPAddress != currentConf.RTSPAddress ||
-		!reflect.DeepEqual(newConf.RTMPTrustedProxies, currentConf.RTMPTrustedProxies) ||
-		newConf.RunOnConnect != currentConf.RunOnConnect ||
-		newConf.RunOnConnectRestart != currentConf.RunOnConnectRestart ||
-		newConf.RunOnDisconnect != currentConf.RunOnDisconnect ||
+		newConf.RTMP != p.conf.RTMP ||
+		newConf.RTMPEncryption != p.conf.RTMPEncryption ||
+		newConf.RTMPSAddress != p.conf.RTMPSAddress ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.RTMPServerCert != p.conf.RTMPServerCert ||
+		newConf.RTMPServerKey != p.conf.RTMPServerKey ||
+		newConf.RTSPAddress != p.conf.RTSPAddress ||
+		!reflect.DeepEqual(newConf.RTMPTrustedProxies, p.conf.RTMPTrustedProxies) ||
+		newConf.RunOnConnect != p.conf.RunOnConnect ||
+		newConf.RunOnConnectRestart != p.conf.RunOnConnectRestart ||
+		newConf.RunOnDisconnect != p.conf.RunOnDisconnect ||
 		closeMetrics ||
-		closePathManager ||
-		closeLogger
+		closePathManager
 
-	closeHLSServer := newConf == nil ||
-		newConf.HLS != currentConf.HLS ||
-		newConf.HLSAddress != currentConf.HLSAddress ||
-		newConf.HLSEncryption != currentConf.HLSEncryption ||
-		newConf.HLSServerKey != currentConf.HLSServerKey ||
-		newConf.HLSServerCert != currentConf.HLSServerCert ||
-		!slices.Equal(newConf.HLSAllowOrigins, currentConf.HLSAllowOrigins) ||
-		!reflect.DeepEqual(newConf.HLSTrustedProxies, currentConf.HLSTrustedProxies) ||
-		newConf.HLSAlwaysRemux != currentConf.HLSAlwaysRemux ||
-		newConf.HLSSegmentCount != currentConf.HLSSegmentCount ||
-		newConf.HLSSegmentDuration != currentConf.HLSSegmentDuration ||
-		newConf.HLSPartDuration != currentConf.HLSPartDuration ||
-		newConf.HLSSegmentMaxSize != currentConf.HLSSegmentMaxSize ||
-		newConf.HLSDirectory != currentConf.HLSDirectory ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.HLSMuxerCloseAfter != currentConf.HLSMuxerCloseAfter ||
-		newConf.HLSCDNSecret != currentConf.HLSCDNSecret ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
+	closeHLSServer := newConf == nil || //nolint:dupl
+		newConf.HLS != p.conf.HLS ||
+		newConf.HLSAddress != p.conf.HLSAddress ||
+		newConf.HLSEncryption != p.conf.HLSEncryption ||
+		newConf.HLSServerKey != p.conf.HLSServerKey ||
+		newConf.HLSServerCert != p.conf.HLSServerCert ||
+		!slices.Equal(newConf.HLSAllowOrigins, p.conf.HLSAllowOrigins) ||
+		!reflect.DeepEqual(newConf.HLSTrustedProxies, p.conf.HLSTrustedProxies) ||
+		newConf.HLSAlwaysRemux != p.conf.HLSAlwaysRemux ||
+		newConf.HLSSegmentCount != p.conf.HLSSegmentCount ||
+		newConf.HLSSegmentDuration != p.conf.HLSSegmentDuration ||
+		newConf.HLSPartDuration != p.conf.HLSPartDuration ||
+		newConf.HLSSegmentMaxSize != p.conf.HLSSegmentMaxSize ||
+		newConf.HLSDirectory != p.conf.HLSDirectory ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.HLSMuxerCloseAfter != p.conf.HLSMuxerCloseAfter ||
+		newConf.HLSCDNSecret != p.conf.HLSCDNSecret ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
 		closePathManager ||
-		closeMetrics ||
-		closeLogger
+		closeMetrics
 
 	closeCompatServer := newConf == nil ||
-		newConf.CompatAPI != currentConf.CompatAPI ||
-		newConf.CompatAPIAddress != currentConf.CompatAPIAddress ||
-		newConf.CompatAPIEncryption != currentConf.CompatAPIEncryption ||
-		newConf.CompatAPIServerKey != currentConf.CompatAPIServerKey ||
-		newConf.CompatAPIServerCert != currentConf.CompatAPIServerCert ||
-		!slices.Equal(newConf.CompatAPIAllowOrigins, currentConf.CompatAPIAllowOrigins) ||
-		!reflect.DeepEqual(newConf.CompatAPITrustedProxies, currentConf.CompatAPITrustedProxies) ||
-		newConf.CompatAPITimeOffsetMinutes != currentConf.CompatAPITimeOffsetMinutes ||
-		newConf.CompatAPIIndexUpdateInterval != currentConf.CompatAPIIndexUpdateInterval ||
-		newConf.CompatAPIIndexEngine != currentConf.CompatAPIIndexEngine ||
-		newConf.CompatAPIIndexEngineHybridDay != currentConf.CompatAPIIndexEngineHybridDay ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
+		newConf.CompatAPI != p.conf.CompatAPI ||
+		newConf.CompatAPIAddress != p.conf.CompatAPIAddress ||
+		newConf.CompatAPIEncryption != p.conf.CompatAPIEncryption ||
+		newConf.CompatAPIServerKey != p.conf.CompatAPIServerKey ||
+		newConf.CompatAPIServerCert != p.conf.CompatAPIServerCert ||
+		!slices.Equal(p.conf.CompatAPIAllowOrigins, newConf.CompatAPIAllowOrigins) ||
+		!reflect.DeepEqual(newConf.CompatAPITrustedProxies, p.conf.CompatAPITrustedProxies) ||
+		newConf.CompatAPITimeOffsetMinutes != p.conf.CompatAPITimeOffsetMinutes ||
+		newConf.CompatAPIIndexUpdateInterval != p.conf.CompatAPIIndexUpdateInterval ||
+		newConf.CompatAPIIndexEngine != p.conf.CompatAPIIndexEngine ||
+		newConf.CompatAPIIndexEngineHybridDay != p.conf.CompatAPIIndexEngineHybridDay ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
 		closeAuthManager ||
-		closePathManager ||
-		closeLogger
-	if !closeCompatServer && p.compatServer != nil && !reflect.DeepEqual(newConf.Paths, currentConf.Paths) {
+		closePathManager
+	if !closeCompatServer && p.compatServer != nil && !reflect.DeepEqual(newConf.Paths, p.conf.Paths) {
 		p.compatServer.ReloadPathConfs(newConf.Paths)
 	}
 
-	closeWebRTCServer := newConf == nil ||
-		newConf.WebRTC != currentConf.WebRTC ||
-		newConf.WebRTCAddress != currentConf.WebRTCAddress ||
-		newConf.WebRTCEncryption != currentConf.WebRTCEncryption ||
-		newConf.WebRTCServerKey != currentConf.WebRTCServerKey ||
-		newConf.WebRTCServerCert != currentConf.WebRTCServerCert ||
-		!slices.Equal(newConf.WebRTCAllowOrigins, currentConf.WebRTCAllowOrigins) ||
-		!reflect.DeepEqual(newConf.WebRTCTrustedProxies, currentConf.WebRTCTrustedProxies) ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.UDPReadBufferSize != currentConf.UDPReadBufferSize ||
-		newConf.WebRTCLocalUDPAddress != currentConf.WebRTCLocalUDPAddress ||
-		newConf.WebRTCLocalTCPAddress != currentConf.WebRTCLocalTCPAddress ||
-		newConf.WebRTCIPsFromInterfaces != currentConf.WebRTCIPsFromInterfaces ||
-		!reflect.DeepEqual(newConf.WebRTCIPsFromInterfacesList, currentConf.WebRTCIPsFromInterfacesList) ||
-		!reflect.DeepEqual(newConf.WebRTCAdditionalHosts, currentConf.WebRTCAdditionalHosts) ||
-		!reflect.DeepEqual(newConf.WebRTCICEServers2, currentConf.WebRTCICEServers2) ||
-		newConf.WebRTCSTUNGatherTimeout != currentConf.WebRTCSTUNGatherTimeout ||
-		newConf.WebRTCHandshakeTimeout != currentConf.WebRTCHandshakeTimeout ||
-		newConf.WebRTCTrackGatherTimeout != currentConf.WebRTCTrackGatherTimeout ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
+	closeWebRTCServer := newConf == nil || //nolint:dupl
+		newConf.WebRTC != p.conf.WebRTC ||
+		newConf.WebRTCAddress != p.conf.WebRTCAddress ||
+		newConf.WebRTCEncryption != p.conf.WebRTCEncryption ||
+		newConf.WebRTCServerKey != p.conf.WebRTCServerKey ||
+		newConf.WebRTCServerCert != p.conf.WebRTCServerCert ||
+		!slices.Equal(newConf.WebRTCAllowOrigins, p.conf.WebRTCAllowOrigins) ||
+		!reflect.DeepEqual(newConf.WebRTCTrustedProxies, p.conf.WebRTCTrustedProxies) ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.UDPReadBufferSize != p.conf.UDPReadBufferSize ||
+		newConf.UDPWriteBufferSize != p.conf.UDPWriteBufferSize ||
+		newConf.UDPMaxPayloadSize != p.conf.UDPMaxPayloadSize ||
+		newConf.WebRTCLocalUDPAddress != p.conf.WebRTCLocalUDPAddress ||
+		newConf.WebRTCLocalTCPAddress != p.conf.WebRTCLocalTCPAddress ||
+		newConf.WebRTCIPsFromInterfaces != p.conf.WebRTCIPsFromInterfaces ||
+		!reflect.DeepEqual(newConf.WebRTCIPsFromInterfacesExcludeList, p.conf.WebRTCIPsFromInterfacesExcludeList) ||
+		!reflect.DeepEqual(newConf.WebRTCIPsFromInterfacesList, p.conf.WebRTCIPsFromInterfacesList) ||
+		!reflect.DeepEqual(newConf.WebRTCAdditionalHosts, p.conf.WebRTCAdditionalHosts) ||
+		!reflect.DeepEqual(newConf.WebRTCICEServers2Computed, p.conf.WebRTCICEServers2Computed) ||
+		newConf.WebRTCSTUNGatherTimeout != p.conf.WebRTCSTUNGatherTimeout ||
+		newConf.WebRTCHandshakeTimeout != p.conf.WebRTCHandshakeTimeout ||
+		newConf.WebRTCTrackGatherTimeout != p.conf.WebRTCTrackGatherTimeout ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
 		closeMetrics ||
-		closePathManager ||
-		closeLogger
+		closePathManager
 
 	closeSRTServer := newConf == nil ||
-		newConf.SRT != currentConf.SRT ||
-		newConf.SRTAddress != currentConf.SRTAddress ||
-		newConf.RTSPAddress != currentConf.RTSPAddress ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.UDPMaxPayloadSize != currentConf.UDPMaxPayloadSize ||
-		newConf.RunOnConnect != currentConf.RunOnConnect ||
-		newConf.RunOnConnectRestart != currentConf.RunOnConnectRestart ||
-		newConf.RunOnDisconnect != currentConf.RunOnDisconnect ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
+		newConf.UDPReadBufferSize != p.conf.UDPReadBufferSize ||
+		newConf.UDPWriteBufferSize != p.conf.UDPWriteBufferSize ||
+		newConf.SRT != p.conf.SRT ||
+		newConf.SRTAddress != p.conf.SRTAddress ||
+		newConf.SRTMinLatency != p.conf.SRTMinLatency ||
+		newConf.RTSPAddress != p.conf.RTSPAddress ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.UDPMaxPayloadSize != p.conf.UDPMaxPayloadSize ||
+		newConf.RunOnConnect != p.conf.RunOnConnect ||
+		newConf.RunOnConnectRestart != p.conf.RunOnConnectRestart ||
+		newConf.RunOnDisconnect != p.conf.RunOnDisconnect ||
 		closeMetrics ||
-		closePathManager ||
-		closeLogger
+		closePathManager
 
 	closeMoQServer := newConf == nil ||
-		newConf.MoQ != currentConf.MoQ ||
-		newConf.MoQHTTP2Address != currentConf.MoQHTTP2Address ||
-		newConf.MoQHTTP3Address != currentConf.MoQHTTP3Address ||
-		newConf.MoQQUICAddress != currentConf.MoQQUICAddress ||
-		newConf.MoQServerKey != currentConf.MoQServerKey ||
-		newConf.MoQServerCert != currentConf.MoQServerCert ||
-		!slices.Equal(newConf.MoQAllowOrigins, currentConf.MoQAllowOrigins) ||
-		!reflect.DeepEqual(newConf.MoQTrustedProxies, currentConf.MoQTrustedProxies) ||
-		newConf.UDPReadBufferSize != currentConf.UDPReadBufferSize ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
+		newConf.MoQ != p.conf.MoQ ||
+		newConf.MoQHTTP2Address != p.conf.MoQHTTP2Address ||
+		newConf.MoQHTTP3Address != p.conf.MoQHTTP3Address ||
+		newConf.MoQQUICAddress != p.conf.MoQQUICAddress ||
+		newConf.MoQServerKey != p.conf.MoQServerKey ||
+		newConf.MoQServerCert != p.conf.MoQServerCert ||
+		newConf.UDPMaxPayloadSize != p.conf.UDPMaxPayloadSize ||
+		!slices.Equal(newConf.MoQAllowOrigins, p.conf.MoQAllowOrigins) ||
+		!reflect.DeepEqual(newConf.MoQTrustedProxies, p.conf.MoQTrustedProxies) ||
+		newConf.UDPReadBufferSize != p.conf.UDPReadBufferSize ||
+		newConf.UDPWriteBufferSize != p.conf.UDPWriteBufferSize ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
 		closeMetrics ||
-		closePathManager ||
-		closeLogger
+		closePathManager
 
 	closeAPI := newConf == nil ||
-		newConf.API != currentConf.API ||
-		newConf.APIAddress != currentConf.APIAddress ||
-		newConf.APIEncryption != currentConf.APIEncryption ||
-		newConf.APIServerKey != currentConf.APIServerKey ||
-		newConf.APIServerCert != currentConf.APIServerCert ||
-		!slices.Equal(newConf.APIAllowOrigins, currentConf.APIAllowOrigins) ||
-		!reflect.DeepEqual(newConf.APITrustedProxies, currentConf.APITrustedProxies) ||
-		newConf.ReadTimeout != currentConf.ReadTimeout ||
-		newConf.WriteTimeout != currentConf.WriteTimeout ||
-		newConf.DumpPackets != currentConf.DumpPackets ||
+		newConf.API != p.conf.API ||
+		newConf.APIAddress != p.conf.APIAddress ||
+		newConf.APIEncryption != p.conf.APIEncryption ||
+		newConf.APIServerKey != p.conf.APIServerKey ||
+		newConf.APIServerCert != p.conf.APIServerCert ||
+		!slices.Equal(optionalAllowOrigins(newConf.APIAllowOrigins), optionalAllowOrigins(p.conf.APIAllowOrigins)) ||
+		!reflect.DeepEqual(newConf.APITrustedProxies, p.conf.APITrustedProxies) ||
+		newConf.ReadTimeout != p.conf.ReadTimeout ||
+		newConf.WriteTimeout != p.conf.WriteTimeout ||
+		newConf.DumpPackets != p.conf.DumpPackets ||
 		closeAuthManager ||
 		closePathManager ||
 		closeRTSPServer ||
@@ -1471,7 +1599,7 @@ func (p *Core) closeResourcesFrom(currentConf *conf.Conf, newConf *conf.Conf) {
 		closeWebRTCServer ||
 		closeSRTServer ||
 		closeMoQServer ||
-		closeLogger
+		closeCompatServer
 
 	closeSysMetrics := newConf == nil || !newConf.API
 
@@ -1563,9 +1691,7 @@ func (p *Core) closeResourcesFrom(currentConf *conf.Conf, newConf *conf.Conf) {
 		p.onvifService = nil
 	}
 
-	// Full stop: flush the DVR index after recorders have closed current
-	// segments (OnSegmentComplete). Doing this earlier drops the last files
-	// and races pm2 kill_timeout.
+	// Full stop: flush the DVR index after recorders have closed current segments.
 	if newConf == nil && p.compatServer != nil {
 		p.compatServer.Close()
 		p.compatServer = nil
@@ -1601,224 +1727,50 @@ func (p *Core) closeResourcesFrom(currentConf *conf.Conf, newConf *conf.Conf) {
 		p.externalCmdPool.Close()
 	}
 
-	if closeLogger && p.logger != nil {
-		if newConf == nil {
-			p.logger.Close()
-		}
+	if newConf == nil && p.logger != nil {
+		p.logger.Close()
 		p.logger = nil
-	}
-}
-
-func (p *Core) acceptConfig(newConf *conf.Conf, validateErr error, res chan error) {
-	if validateErr != nil {
-		res <- validateErr
-		return
-	}
-
-	oldConf := p.conf.Load()
-	p.conf.Store(newConf)
-
-	// activateConf can restart the API server that is waiting for this response.
-	res <- nil
-
-	err := p.activateConf(oldConf, newConf)
-	if err != nil {
-		p.Log(logger.Error, "failed to apply configuration: %s", err)
-		p.conf.Store(oldConf)
-		rollbackErr := p.activateConf(newConf, oldConf)
-		if rollbackErr != nil {
-			p.Log(logger.Error, "failed to roll back configuration: %s", rollbackErr)
-		}
-		return
-	}
-
-	p.persistConf(newConf)
-}
-
-func (p *Core) reloadConf(newConf *conf.Conf) error {
-	oldConf := p.conf.Load()
-	p.conf.Store(newConf)
-	p.persistConf(newConf)
-	return p.activateConf(oldConf, newConf)
-}
-
-func (p *Core) activateConf(oldConf *conf.Conf, newConf *conf.Conf) error {
-	oldLogger := p.logger
-
-	p.closeResourcesFrom(oldConf, newConf)
-
-	err := p.createResources(false)
-	if err != nil {
-		if p.logger != oldLogger {
-			p.logger = oldLogger
-		}
-		return err
-	}
-
-	if p.logger != oldLogger {
-		oldLogger.Close()
 	}
 
 	return nil
 }
 
-func (p *Core) apiConfigSnapshot() *conf.Conf {
-	return p.conf.Load()
+// applyInternalUsers applies a configuration that differs from the current one
+// only by internal users, without considering anything else.
+func (p *Core) applyInternalUsers(newConf *conf.Conf, newIDs []uuid.UUID) {
+	p.authManager.ReloadInternalUsers(newConf.AuthInternalUsers)
+
+	p.confMutex.Lock()
+	p.conf = newConf
+	p.internalUserIDs = newIDs
+	p.confMutex.Unlock()
+
+	p.persistConf(newConf)
 }
 
-func (p *Core) doAPIConfigGlobalPatch(in conf.OptionalGlobal) (*conf.Conf, error) {
-	newConf := p.conf.Load().Clone()
-	newConf.PatchGlobal(&in)
-
-	if err := newConf.Validate(nil); err != nil {
-		return nil, err
+func (p *Core) applyConf(newConf *conf.Conf) error {
+	newIDs := p.internalUserIDs
+	if !reflect.DeepEqual(p.conf.AuthInternalUsers, newConf.AuthInternalUsers) {
+		newIDs = matchInternalUserIDs(p.conf.AuthInternalUsers, p.internalUserIDs, newConf.AuthInternalUsers)
 	}
 
-	p.Log(logger.Info, "reloading configuration (API request)")
-	return newConf, nil
-}
-
-func (p *Core) doAPIConfigPathDefaultsPatch(in conf.OptionalPath) (*conf.Conf, error) {
-	newConf := p.conf.Load().Clone()
-	newConf.PatchPathDefaults(&in)
-
-	if err := newConf.Validate(nil); err != nil {
-		return nil, err
+	err := p.closeResources(newConf)
+	if err != nil {
+		return err
 	}
 
-	p.Log(logger.Info, "reloading configuration (API request)")
-	return newConf, nil
-}
+	p.confMutex.Lock()
+	p.conf = newConf
+	p.internalUserIDs = newIDs
+	p.confMutex.Unlock()
 
-func (p *Core) doAPIConfigPathAdd(name string, in conf.OptionalPath) (*conf.Conf, error) {
-	newConf := p.conf.Load().Clone()
-
-	if err := newConf.AddPath(name, &in); err != nil {
-		return nil, err
+	err = p.createResources(false)
+	if err != nil {
+		return err
 	}
 
-	if err := newConf.Validate(nil); err != nil {
-		return nil, err
-	}
-
-	p.Log(logger.Info, "reloading configuration (API request)")
-	return newConf, nil
-}
-
-func (p *Core) doAPIConfigPathPatch(name string, in conf.OptionalPath) (*conf.Conf, error) {
-	newConf := p.conf.Load().Clone()
-
-	if err := newConf.PatchPath(name, &in); err != nil {
-		return nil, err
-	}
-
-	if err := newConf.Validate(nil); err != nil {
-		return nil, err
-	}
-
-	p.Log(logger.Info, "reloading configuration (API request)")
-	return newConf, nil
-}
-
-func (p *Core) doAPIConfigPathReplace(name string, in conf.OptionalPath) (*conf.Conf, error) {
-	newConf := p.conf.Load().Clone()
-
-	if err := newConf.ReplacePath(name, &in); err != nil {
-		return nil, err
-	}
-
-	if err := newConf.Validate(nil); err != nil {
-		return nil, err
-	}
-
-	p.Log(logger.Info, "reloading configuration (API request)")
-	return newConf, nil
-}
-
-func (p *Core) doAPIConfigPathDelete(name string) (*conf.Conf, error) {
-	newConf := p.conf.Load().Clone()
-
-	if err := newConf.RemovePath(name); err != nil {
-		return nil, err
-	}
-
-	if err := newConf.Validate(nil); err != nil {
-		return nil, err
-	}
-
-	p.Log(logger.Info, "reloading configuration (API request)")
-	return newConf, nil
-}
-
-// APIConfigSnapshot implements apiParent.
-func (p *Core) APIConfigSnapshot() *conf.Conf {
-	return p.apiConfigSnapshot()
-}
-
-// APIConfigGlobalPatch implements apiParent.
-func (p *Core) APIConfigGlobalPatch(in conf.OptionalGlobal) error {
-	res := make(chan error)
-	select {
-	case p.chAPIConfigGlobalPatch <- configGlobalPatchReq{conf: in, res: res}:
-		return <-res
-	case <-p.ctx.Done():
-		return fmt.Errorf("terminated")
-	}
-}
-
-// APIConfigPathDefaultsPatch implements apiParent.
-func (p *Core) APIConfigPathDefaultsPatch(in conf.OptionalPath) error {
-	res := make(chan error)
-	select {
-	case p.chAPIConfigPathDefaultsPatch <- configPathDefaultsPatchReq{conf: in, res: res}:
-		return <-res
-	case <-p.ctx.Done():
-		return fmt.Errorf("terminated")
-	}
-}
-
-// APIConfigPathsAdd implements apiParent.
-func (p *Core) APIConfigPathsAdd(name string, in conf.OptionalPath) error {
-	res := make(chan error)
-	select {
-	case p.chAPIConfigPathAdd <- configPathAddReq{name: name, conf: in, res: res}:
-		return <-res
-	case <-p.ctx.Done():
-		return fmt.Errorf("terminated")
-	}
-}
-
-// APIConfigPathsPatch implements apiParent.
-func (p *Core) APIConfigPathsPatch(name string, in conf.OptionalPath) error {
-	res := make(chan error)
-	select {
-	case p.chAPIConfigPathPatch <- configPathPatchReq{name: name, conf: in, res: res}:
-		return <-res
-	case <-p.ctx.Done():
-		return fmt.Errorf("terminated")
-	}
-}
-
-// APIConfigPathsReplace implements apiParent.
-func (p *Core) APIConfigPathsReplace(name string, in conf.OptionalPath) error {
-	res := make(chan error)
-	select {
-	case p.chAPIConfigPathReplace <- configPathReplaceReq{name: name, conf: in, res: res}:
-		return <-res
-	case <-p.ctx.Done():
-		return fmt.Errorf("terminated")
-	}
-}
-
-// APIConfigPathsDelete implements apiParent.
-func (p *Core) APIConfigPathsDelete(name string) error {
-	res := make(chan error)
-	select {
-	case p.chAPIConfigPathDelete <- configPathDeleteReq{name: name, res: res}:
-		return <-res
-	case <-p.ctx.Done():
-		return fmt.Errorf("terminated")
-	}
+	p.persistConf(newConf)
+	return nil
 }
 
 // APIRestart implements apiParent.
@@ -1862,7 +1814,7 @@ func (p *Core) APIUpgrade() (*defs.APIUpgrade, error) {
 }
 
 func (p *Core) persistConf(newConf *conf.Conf) {
-	if p.confPath == "" {
+	if p.confPath == "" || p.saveConf == nil {
 		return
 	}
 	if _, ok := os.LookupEnv("MTX_CONFKEY"); ok {

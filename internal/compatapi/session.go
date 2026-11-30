@@ -169,7 +169,7 @@ func (s *Server) sessionForRequest(ctx *gin.Context) (*session, bool) {
 		return sx, false
 	}
 
-	creds := httpp.Credentials(ctx.Request)
+	creds := httpCredentials(ctx.Request)
 	pathName := requestPathName(ctx.Request.URL.Path)
 	sx := &session{
 		uuid:       uuid.New(),

@@ -162,11 +162,23 @@ func (h *DestHandler) ID() uuid.UUID {
 	return h.uuid
 }
 
+func (h *DestHandler) setPos(pos int) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	h.Pos = pos
+}
+
+func (h *DestHandler) getPos() int {
+	h.mutex.RLock()
+	defer h.mutex.RUnlock()
+	return h.Pos
+}
+
 // Log implements logger.Writer.
 func (h *DestHandler) Log(level logger.Level, format string, args ...any) {
 	id := hex.EncodeToString(h.uuid[:4])
 	h.Parent.Log(level, "[%s dest %d %s] "+format,
-		append([]any{strings.ToUpper(string(h.protocol)), h.Pos, id}, args...)...)
+		append([]any{strings.ToUpper(string(h.protocol)), h.getPos(), id}, args...)...)
 }
 
 func (h *DestHandler) run(strm *stream.Stream) {
@@ -227,12 +239,13 @@ func (h *DestHandler) runOnce(strm *stream.Stream) error {
 
 	case defs.APIForwardDestTypeRTSP:
 		dest = &forwardrtsp.Dest{
-			Stream:          strm,
-			Dest:            resolvedDest,
-			DestFingerprint: h.Conf.DestFingerprint,
-			ReadTimeout:     h.ReadTimeout,
-			WriteTimeout:    h.WriteTimeout,
-			Parent:          h,
+			Stream:            strm,
+			Dest:              resolvedDest,
+			DestFingerprint:   h.Conf.DestFingerprint,
+			ReadTimeout:       h.ReadTimeout,
+			WriteTimeout:      h.WriteTimeout,
+			UDPMaxPayloadSize: h.UDPMaxPayloadSize,
+			Parent:            h,
 		}
 
 	case defs.APIForwardDestTypeSRT:
@@ -246,22 +259,26 @@ func (h *DestHandler) runOnce(strm *stream.Stream) error {
 
 	case defs.APIForwardDestTypeMoQ:
 		dest = &forwardmoq.Dest{
-			Stream:          strm,
-			Dest:            resolvedDest,
-			DestFingerprint: h.Conf.DestFingerprint,
-			Transport:       h.Conf.MoQTransport,
-			Parent:          h,
+			Stream:            strm,
+			Dest:              resolvedDest,
+			DestFingerprint:   h.Conf.DestFingerprint,
+			Transport:         h.Conf.MoQTransport,
+			ReadTimeout:       h.ReadTimeout,
+			WriteTimeout:      h.WriteTimeout,
+			UDPMaxPayloadSize: h.UDPMaxPayloadSize,
+			Parent:            h,
 		}
 
 	case defs.APIForwardDestTypeWebRTC:
 		dest = &forwardwebrtc.Dest{
-			Stream:          strm,
-			Dest:            resolvedDest,
-			DestFingerprint: h.Conf.DestFingerprint,
-			ReadTimeout:     h.ReadTimeout,
-			BearerToken:     h.Conf.WHIPBearerToken,
-			SkipTracks:      []formatlabel.Label(skipTracks),
-			Parent:          h,
+			Stream:            strm,
+			Dest:              resolvedDest,
+			DestFingerprint:   h.Conf.DestFingerprint,
+			ReadTimeout:       h.ReadTimeout,
+			BearerToken:       h.Conf.WHIPBearerToken,
+			SkipTracks:        []formatlabel.Label(skipTracks),
+			UDPMaxPayloadSize: h.UDPMaxPayloadSize,
+			Parent:            h,
 		}
 
 	default:
@@ -294,7 +311,7 @@ func (h *DestHandler) runOnce(strm *stream.Stream) error {
 
 	case <-h.ctx.Done():
 		destCtxCancel()
-		<-errChan
+		<-errChan //nolint:errcheck
 		return errTerminated
 	}
 }

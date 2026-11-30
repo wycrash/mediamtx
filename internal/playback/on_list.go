@@ -1,54 +1,33 @@
 package playback
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/recordstore"
 )
 
-type listEntryDuration time.Duration
+// maxParallelSegmentReads is the maximum number of segments read at once.
+// Each read blocks an OS thread while the file is opened, therefore an
+// unbounded number of reads can exhaust OS threads when storage is slow.
+const maxParallelSegmentReads = 16
 
-func (d listEntryDuration) MarshalJSON() ([]byte, error) {
-	return json.Marshal(time.Duration(d).Seconds())
-}
-
-type parsedSegment struct {
-	start    time.Time
-	init     *fmp4.Init
-	duration time.Duration
-}
-
-func parseSegment(seg *recordstore.Segment) (*parsedSegment, error) {
-	f, err := os.Open(seg.Fpath)
+func parseSegment(ctx context.Context, seg *recordstore.Segment) (*parsedSegment, error) {
+	init, duration, err := recordstore.SegmentFMP4ReadHeaderAndDuration(ctx, seg.Fpath)
 	if err != nil {
 		return nil, err
-	}
-	defer f.Close()
-
-	init, duration, err := segmentFMP4ReadHeader(f)
-	if err != nil {
-		return nil, err
-	}
-
-	// if duration is not present in the header, compute it
-	// by parsing each part
-	if duration == 0 {
-		duration, err = segmentFMP4ReadDurationFromParts(f, init)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	return &parsedSegment{
@@ -58,31 +37,41 @@ func parseSegment(seg *recordstore.Segment) (*parsedSegment, error) {
 	}, nil
 }
 
-func parseSegments(segments []*recordstore.Segment) ([]*parsedSegment, error) {
-	parsed := make([]*parsedSegment, len(segments))
-	ch := make(chan error)
-
+func parseSegments(ctx context.Context, segments []*recordstore.Segment) ([]*parsedSegment, error) {
 	// process segments in parallel.
 	// parallel random access should improve performance in most cases.
 	// ref: https://pkolaczk.github.io/disk-parallelism/
-	for i, seg := range segments {
-		go func(i int, seg *recordstore.Segment) {
-			var err error
-			parsed[i], err = parseSegment(seg)
-			ch <- err
-		}(i, seg)
+
+	workerCount := min(maxParallelSegmentReads, len(segments))
+	parsed := make([]*parsedSegment, len(segments))
+	group, workerCtx := errgroup.WithContext(ctx)
+
+	for worker := range workerCount {
+		group.Go(func() error {
+			for i := worker; i < len(segments); i += workerCount {
+				if err := workerCtx.Err(); err != nil {
+					return err
+				}
+
+				seg, err := parseSegment(workerCtx, segments[i])
+				if err != nil {
+					return err
+				}
+				parsed[i] = seg
+			}
+			return nil
+		})
 	}
 
-	var err error
-
-	for range segments {
-		err2 := <-ch
-		if err2 != nil {
-			err = err2
-		}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 
-	return parsed, err
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return parsed, nil
 }
 
 func urlScheme(ctx *gin.Context, trustedProxies conf.IPNetworks, encryption bool) string {
@@ -98,12 +87,6 @@ func urlScheme(ctx *gin.Context, trustedProxies conf.IPNetworks, encryption bool
 	}
 
 	return "http"
-}
-
-type listEntry struct {
-	Start    time.Time         `json:"start"`
-	Duration listEntryDuration `json:"duration"`
-	URL      string            `json:"url"`
 }
 
 func concatenateSegments(parsed []*parsedSegment) []listEntry {
@@ -133,11 +116,12 @@ func concatenateSegments(parsed []*parsedSegment) []listEntry {
 }
 
 func parseAndConcatenate(
+	ctx context.Context,
 	recordFormat conf.RecordFormat,
 	segments []*recordstore.Segment,
 ) ([]listEntry, error) {
 	if recordFormat == conf.RecordFormatFMP4 {
-		parsed, err := parseSegments(segments)
+		parsed, err := parseSegments(ctx, segments)
 		if err != nil {
 			return nil, err
 		}
@@ -147,6 +131,24 @@ func parseAndConcatenate(
 	}
 
 	return nil, fmt.Errorf("MPEG-TS format is not supported yet")
+}
+
+type listEntryDuration time.Duration
+
+func (d listEntryDuration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).Seconds())
+}
+
+type parsedSegment struct {
+	start    time.Time
+	init     *fmp4.Init
+	duration time.Duration
+}
+
+type listEntry struct {
+	Start    time.Time         `json:"start"`
+	Duration listEntryDuration `json:"duration"`
+	URL      string            `json:"url"`
 }
 
 func (s *Server) onList(ctx *gin.Context) {
@@ -193,8 +195,13 @@ func (s *Server) onList(ctx *gin.Context) {
 		end = &tmp
 	}
 
-	segments, err := recordstore.FindSegments(pathConf, pathName, start, end)
+	segments, err := recordstore.FindSegments(ctx.Request.Context(), pathConf, pathName, start, end)
 	if err != nil {
+		// user aborted the request
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+
 		if errors.Is(err, recordstore.ErrNoSegmentsFound) {
 			s.writeError(ctx, http.StatusNotFound, err)
 		} else {
@@ -203,8 +210,13 @@ func (s *Server) onList(ctx *gin.Context) {
 		return
 	}
 
-	entries, err := parseAndConcatenate(pathConf.RecordFormat, segments)
+	entries, err := parseAndConcatenate(ctx.Request.Context(), pathConf.RecordFormat, segments)
 	if err != nil {
+		// user aborted the request
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+
 		s.writeError(ctx, http.StatusInternalServerError, err)
 		return
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"sync"
+	"time"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 
@@ -28,8 +29,10 @@ type parent interface {
 
 // Source is a MoQ static source.
 type Source struct {
-	ReadTimeout conf.Duration
-	Parent      parent
+	ReadTimeout       conf.Duration
+	WriteTimeout      conf.Duration
+	UDPMaxPayloadSize int
+	Parent            parent
 
 	mutex        sync.RWMutex
 	client       *protomoq.Client
@@ -85,10 +88,13 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 	}
 
 	client := &protomoq.Client{
-		URL:       u,
-		Transport: params.Conf.MoQTransport,
-		TLSConfig: ptls.MakeConfig(params.Conf.SourceFingerprint),
-		Log:       s,
+		URL:               u,
+		Transport:         params.Conf.MoQTransport,
+		TLSConfig:         ptls.MakeConfig(params.Conf.SourceFingerprint),
+		ReadTimeout:       time.Duration(s.ReadTimeout),
+		WriteTimeout:      time.Duration(s.WriteTimeout),
+		Log:               s,
+		UDPMaxPayloadSize: s.UDPMaxPayloadSize,
 	}
 	if err = client.Initialize(params.Context); err != nil {
 		return err
@@ -109,7 +115,7 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 	}()
 
 	catalogSg := make(chan *subgroup.SubGroup, 1)
-	err = client.Subscribe(params.Context, ".catalog", func(sg *subgroup.SubGroup) error {
+	err = client.Subscribe(params.Context, "catalog", func(sg *subgroup.SubGroup) error {
 		s.addInboundBytes(sg.Objects)
 
 		select {
@@ -178,13 +184,16 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 		}
 	}
 
-	select {
-	case err = <-client.Errors():
-		return err
-	case <-params.ReloadConf:
-		return nil
-	case <-params.Context.Done():
-		return nil
+	for {
+		select {
+		case err = <-client.Errors():
+			return err
+
+		case <-params.ReloadConf:
+
+		case <-params.Context.Done():
+			return nil
+		}
 	}
 }
 

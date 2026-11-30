@@ -1,4 +1,4 @@
-package api //nolint:revive
+package api_test
 
 import (
 	"net/http"
@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/logger"
@@ -23,7 +24,7 @@ func TestLogsList(t *testing.T) {
 	ring.Push(t0.Add(4*time.Second), logger.Error, "[RTSP] is publishing to path 'cam1'")
 	ring.Push(t0.Add(5*time.Second), logger.Warn, "[HLS] [muxer cam1] skipping track 2 (G711)")
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -79,7 +80,7 @@ func TestLogsList(t *testing.T) {
 }
 
 func TestLogsListEmpty(t *testing.T) {
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),

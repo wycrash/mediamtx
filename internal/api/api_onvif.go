@@ -155,7 +155,7 @@ func (a *API) onOnvifPathsAdd(ctx *gin.Context) {
 			a.writeError(ctx, http.StatusBadRequest, err)
 			return
 		}
-		if err := a.Parent.APIConfigPathsAdd(path.Name, optional); err != nil {
+		if err := a.Parent.APIConfigPathsAdd(a.ctx, path.Name, optional); err != nil {
 			a.rollbackOnvifPaths(created)
 			a.writeError(ctx, http.StatusBadRequest, err)
 			return
@@ -167,7 +167,7 @@ func (a *API) onOnvifPathsAdd(ctx *gin.Context) {
 
 func (a *API) rollbackOnvifPaths(names []string) {
 	for i := len(names) - 1; i >= 0; i-- {
-		_ = a.Parent.APIConfigPathsDelete(names[i])
+		_ = a.Parent.APIConfigPathsDelete(a.ctx, names[i])
 	}
 }
 

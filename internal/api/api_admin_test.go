@@ -1,4 +1,4 @@
-package api //nolint:revive
+package api_test
 
 import (
 	"fmt"
@@ -10,19 +10,20 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/auth"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/test"
 )
 
 func TestAdminUI(t *testing.T) {
-	api := API{
+	api := api.API{
 		Address:      "127.0.0.1:39997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
 		AuthManager: &test.AuthManager{
-			AuthenticateImpl: func(_ *auth.Request) (string, *auth.Error) {
-				return "", &auth.Error{AskCredentials: true, Wrapped: fmt.Errorf("auth error")}
+			AuthenticateImpl: func(_ *auth.Request) (*auth.Result, *auth.Error) {
+				return nil, &auth.Error{AskCredentials: true, Wrapped: fmt.Errorf("auth error")}
 			},
 		},
 		Admin: fstest.MapFS{

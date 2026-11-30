@@ -22,12 +22,13 @@ import (
 
 // Dest is a RTSP forward destination.
 type Dest struct {
-	Stream          *stream.Stream
-	Dest            string
-	DestFingerprint string
-	ReadTimeout     conf.Duration
-	WriteTimeout    conf.Duration
-	Parent          logger.Writer
+	Stream            *stream.Stream
+	Dest              string
+	DestFingerprint   string
+	ReadTimeout       conf.Duration
+	WriteTimeout      conf.Duration
+	UDPMaxPayloadSize int
+	Parent            logger.Writer
 
 	mutex  sync.RWMutex
 	client *gortsplib.Client
@@ -89,11 +90,12 @@ func (d *Dest) Run(ctx context.Context) error {
 	}
 
 	client := &gortsplib.Client{
-		Scheme:       u.Scheme,
-		Host:         u.Host,
-		ReadTimeout:  time.Duration(d.ReadTimeout),
-		WriteTimeout: time.Duration(d.WriteTimeout),
-		TLSConfig:    ptls.MakeConfig(d.DestFingerprint),
+		Scheme:        u.Scheme,
+		Host:          u.Host,
+		ReadTimeout:   time.Duration(d.ReadTimeout),
+		WriteTimeout:  time.Duration(d.WriteTimeout),
+		MaxPacketSize: d.UDPMaxPayloadSize,
+		TLSConfig:     ptls.MakeConfig(d.DestFingerprint),
 		OnRequest: func(req *base.Request) {
 			d.Log(logger.Debug, "[c->s] %v", rtsp.RequestForLog(req))
 		},
@@ -125,7 +127,7 @@ func (d *Dest) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		close(terminate)
 		client.Close()
-		<-errChan
+		<-errChan //nolint:errcheck
 		return fmt.Errorf("terminated")
 	}
 }
@@ -182,8 +184,16 @@ func (d *Dest) runInner(client *gortsplib.Client, desc *description.Session, ter
 	d.Stream.AddReader(r)
 	defer d.Stream.RemoveReader(r)
 
+	clientErr := make(chan error, 1)
+	go func() {
+		clientErr <- client.Wait()
+	}()
+
 	select {
 	case err = <-r.Error():
+		return err
+
+	case err = <-clientErr:
 		return err
 
 	case <-terminate:

@@ -3,6 +3,7 @@ package moq
 import (
 	"encoding/base64"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
@@ -17,6 +18,8 @@ import (
 	"github.com/bluenviron/mediamtx/internal/stream"
 	"github.com/bluenviron/mediamtx/internal/unit"
 )
+
+const maxAACSampleRate = 1<<24 - 1
 
 func findTimestamp(props []property.Property) (int64, bool) {
 	for _, pr := range props {
@@ -101,7 +104,7 @@ func ToStream(cat *catalog.Catalog, subStream **stream.SubStream) (
 				(*subStream).WriteUnit(media, forma, &unit.Unit{PTS: pts, Payload: unit.PayloadVP8(payload)})
 				return nil
 			})
-		case strings.HasPrefix(track.Codec, "avc1"), strings.HasPrefix(track.Codec, "avc3"):
+		case strings.HasPrefix(track.Codec, "avc1") || strings.HasPrefix(track.Codec, "avc3"):
 			forma := &format.H264{
 				PayloadTyp:        96,
 				PacketizationMode: 1,
@@ -135,7 +138,7 @@ func ToStream(cat *catalog.Catalog, subStream **stream.SubStream) (
 				return nil
 			})
 
-		case strings.HasPrefix(track.Codec, "hvc1"), strings.HasPrefix(track.Codec, "hev1"):
+		case strings.HasPrefix(track.Codec, "hvc1") || strings.HasPrefix(track.Codec, "hev1"):
 			forma := &format.H265{
 				PayloadTyp: 96,
 			}
@@ -170,6 +173,10 @@ func ToStream(cat *catalog.Catalog, subStream **stream.SubStream) (
 			})
 
 		case track.Codec == "opus":
+			if track.Channels < 0 {
+				return nil, nil, fmt.Errorf("invalid Opus channel count: %d", track.Channels)
+			}
+
 			channels := track.Channels
 			if channels == 0 {
 				channels = 2
@@ -190,10 +197,24 @@ func ToStream(cat *catalog.Catalog, subStream **stream.SubStream) (
 			})
 
 		case strings.HasPrefix(track.Codec, "mp4a"):
+			if track.Samplerate <= 0 || track.Samplerate > maxAACSampleRate {
+				return nil, nil, fmt.Errorf("invalid AAC sample rate: %d", track.Samplerate)
+			}
+			if track.Channels < 0 || track.Channels > math.MaxUint8 {
+				return nil, nil, fmt.Errorf("invalid AAC channel count: %d", track.Channels)
+			}
+
+			channelConfig := uint8(track.Channels)
+
+			// channel configuration 7 stands for 8 channels
+			if track.Channels == 8 {
+				channelConfig = 7
+			}
+
 			config := &mpeg4audio.AudioSpecificConfig{
 				Type:          mpeg4audio.ObjectTypeAACLC,
 				SampleRate:    track.Samplerate,
-				ChannelConfig: uint8(track.Channels),
+				ChannelConfig: channelConfig,
 			}
 
 			forma := &format.MPEG4Audio{

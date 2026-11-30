@@ -6,9 +6,9 @@
 | **audio** | Opus, MPEG-4 Audio (AAC), MPEG-1/2 Audio (MP3), AC-3, G726, G722, G711 (PCMA, PCMU), LPCM |
 | **other** | KLV, MPEG-TS, any RTP-compatible codec                                                    |
 
-The server supports ingesting RTP streams, transmitted with UDP packets.
+The server supports ingesting streams of RTP packets transmitted with UDP.
 
-In order to read a UDP RTP stream, edit `mediamtx.yml` and replace everything inside section `paths` with the following content:
+In order to read a UDP/RTP stream, edit `mediamtx.yml` and replace everything inside section `paths` with the following content:
 
 ```yml
 paths:
@@ -32,6 +32,22 @@ If the listening IP is a multicast IP, MediaMTX will listen for incoming packets
 paths:
   mypath:
     source: udp+rtp://238.0.0.1:1234?interface=eth0
+    rtpSDP: |
+      v=0
+      o=- 123456789 123456789 IN IP4 192.168.1.100
+      s=H264 Video Stream
+      c=IN IP4 192.168.1.100
+      t=0 0
+      m=video 5004 RTP/AVP 96
+      a=rtpmap:96 H264/90000
+```
+
+To listen on every multicast-capable interface, set the `interface` parameter to `all`.
+
+```yml
+paths:
+  mypath:
+    source: udp+rtp://238.0.0.1:1234?interface=all
     rtpSDP: |
       v=0
       o=- 123456789 123456789 IN IP4 192.168.1.100

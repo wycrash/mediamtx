@@ -11,7 +11,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/bluenviron/mediacommon/v2/pkg/limitedreader"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
@@ -40,9 +42,13 @@ var (
 	reWHIPWHEPWithID = regexp.MustCompile("^/(.+?)/(whip|whep)/(.+?)$")
 )
 
-func trailingSlashLocation(rawPath string, rawQuery string) string {
+func isUnsafeLocationPrefix(r rune) bool {
+	return r == '/' || r == '\\' || unicode.IsControl(r)
+}
+
+func sanitizedLocationWithSlash(rawPath string, rawQuery string) string {
 	res := path.Clean(rawPath)
-	res = strings.TrimLeft(res, "/\\")
+	res = strings.TrimLeftFunc(res, isUnsafeLocationPrefix)
 	res = "/" + res + "/"
 
 	if rawQuery != "" {
@@ -111,6 +117,7 @@ func (s *httpServer) initialize() error {
 		ServerKey:         s.serverKey,
 		Handler:           router,
 		Parent:            s,
+		OnListenError:     s.parent.onListenError,
 	}
 	err := s.inner.Initialize()
 	if err != nil {
@@ -142,6 +149,9 @@ func (s *httpServer) writeErrorNoLog(ctx *gin.Context, status int, err error) {
 }
 
 func (s *httpServer) checkAuthOutsideSession(ctx *gin.Context, pathName string, publish bool) bool {
+	creds := &auth.Credentials{}
+	creds.FromHTTP(ctx.Request)
+
 	_, err := s.pathManager.FindPathConf(defs.PathFindPathConfReq{
 		Author: &logger.InlineWriter{
 			Parent: s,
@@ -153,7 +163,7 @@ func (s *httpServer) checkAuthOutsideSession(ctx *gin.Context, pathName string, 
 			Publish:              publish,
 			UserAgent:            ctx.Request.Header.Get("User-Agent"),
 			Proto:                auth.ProtocolWebRTC,
-			Credentials:          httpp.Credentials(ctx.Request),
+			Credentials:          creds,
 			IP:                   net.ParseIP(ctx.ClientIP()),
 			EnableAskCredentials: true,
 		},
@@ -192,7 +202,7 @@ func (s *httpServer) onWHIPOptions(ctx *gin.Context, pathName string, publish bo
 	ctx.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match")
 	ctx.Header("Access-Control-Expose-Headers", "Accept-Post, Link")
 	ctx.Header("Accept-Post", "application/sdp")
-	ctx.Writer.Header()["Link"] = whip.LinkHeaderMarshal(servers)
+	ctx.Writer.Header()["Link"] = whip.LinkHeader(servers).Marshal()
 	ctx.Writer.WriteHeader(http.StatusNoContent)
 }
 
@@ -203,17 +213,22 @@ func (s *httpServer) onWHIPPost(ctx *gin.Context, pathName string, publish bool)
 		return
 	}
 
-	offer, err := io.ReadAll(&customLimitReader{ctx.Request.Body, maxInboundSDPSize})
+	offer, err := io.ReadAll(&limitedreader.Reader{R: ctx.Request.Body, N: maxInboundSDPSize})
 	if err != nil {
 		return
 	}
 
+	creds := &auth.Credentials{}
+	creds.FromHTTP(ctx.Request)
+
 	res := s.parent.newSession(newSessionReq{
-		pathName:    pathName,
 		remoteAddr:  httpp.RemoteAddr(ctx),
+		pathName:    pathName,
+		query:       ctx.Request.URL.RawQuery,
+		userAgent:   ctx.Request.UserAgent(),
+		credentials: creds,
 		publish:     publish,
 		offer:       offer,
-		httpRequest: ctx.Request,
 	})
 	if res.err != nil {
 		s.writeErrorNoLog(ctx, res.errStatusCode, res.err)
@@ -252,7 +267,7 @@ func (s *httpServer) onWHIPPost(ctx *gin.Context, pathName string, publish bool)
 	// but is kept here for compatibility reasons.
 	ctx.Header("Accept-Patch", "application/trickle-ice-sdpfrag")
 
-	ctx.Writer.Header()["Link"] = whip.LinkHeaderMarshal(servers)
+	ctx.Writer.Header()["Link"] = whip.LinkHeader(servers).Marshal()
 	ctx.Header("Location", sessionLocation(publish, pathName, ctx.Request.URL.RawQuery, res.sx.secret))
 	ctx.Writer.WriteHeader(http.StatusCreated)
 	ctx.Writer.Write(res2.answer)
@@ -271,7 +286,7 @@ func (s *httpServer) onWHIPPatch(ctx *gin.Context, rawSecret string) {
 		return
 	}
 
-	byts, err := io.ReadAll(&customLimitReader{ctx.Request.Body, maxInboundSDPSize})
+	byts, err := io.ReadAll(&limitedreader.Reader{R: ctx.Request.Body, N: maxInboundSDPSize})
 	if err != nil {
 		return
 	}
@@ -431,7 +446,7 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 				s.onPage(ctx, ctx.Request.URL.Path[1:len(ctx.Request.URL.Path)-len("/publish")], true)
 
 			case ctx.Request.URL.Path[len(ctx.Request.URL.Path)-1] != '/':
-				ctx.Header("Location", trailingSlashLocation(ctx.Request.URL.Path, ctx.Request.URL.RawQuery))
+				ctx.Header("Location", sanitizedLocationWithSlash(ctx.Request.URL.Path, ctx.Request.URL.RawQuery))
 				ctx.Writer.WriteHeader(http.StatusFound)
 
 			default:

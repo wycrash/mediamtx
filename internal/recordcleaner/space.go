@@ -246,7 +246,7 @@ func (c *Cleaner) segmentsOnDisk(storageName, diskRoot string, limit int) []*rec
 			continue
 		}
 
-		segments, err := recordstore.FindSegments(pathConf, pathName, nil, nil)
+		segments, err := recordstore.FindSegments(c.ctx, pathConf, pathName, nil, nil)
 		if errors.Is(err, recordstore.ErrNoSegmentsFound) {
 			continue
 		}

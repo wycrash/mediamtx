@@ -21,6 +21,7 @@ linters:
     - usestdlibvars
     - unconvert
     - tparallel
+    - thelper
     - wastedassign
     - whitespace
 
@@ -82,6 +83,9 @@ linters:
       enable-default-rules: true
       rules:
         - name: redundant-import-alias
+
+    copyloopvar:
+      check-alias: true
 
   exclusions:
     rules:

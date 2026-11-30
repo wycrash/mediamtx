@@ -1,10 +1,10 @@
 package api //nolint:revive
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 
+	"github.com/bluenviron/mediacommon/v2/pkg/limitedreader"
 	"github.com/gin-gonic/gin"
 
 	"github.com/bluenviron/mediamtx/internal/conf"
@@ -13,7 +13,7 @@ import (
 )
 
 func (a *API) onConfigPathsList(ctx *gin.Context) {
-	c := conf.Redact(a.Parent.APIConfigSnapshot())
+	c := a.Parent.APIConfigRedactedSnapshot()
 
 	data := &defs.APIPathConfList{
 		Items: make([]conf.Path, len(c.Paths)),
@@ -22,6 +22,8 @@ func (a *API) onConfigPathsList(ctx *gin.Context) {
 	for i, key := range sortedKeys(c.Paths) {
 		data.Items[i] = *c.Paths[key]
 	}
+
+	data.Items = search(data.Items, ctx.Query("search"), func(p conf.Path) string { return p.Name })
 
 	data.ItemCount = len(data.Items)
 	pageCount, err := paginate(&data.Items, ctx.Query("itemsPerPage"), ctx.Query("page"))
@@ -41,7 +43,7 @@ func (a *API) onConfigPathsGet(ctx *gin.Context) {
 		return
 	}
 
-	c := conf.Redact(a.Parent.APIConfigSnapshot())
+	c := a.Parent.APIConfigRedactedSnapshot()
 
 	p, ok := c.Paths[confName]
 	if !ok {
@@ -60,15 +62,15 @@ func (a *API) onConfigPathsAdd(ctx *gin.Context) { //nolint:dupl
 	}
 
 	var p conf.OptionalPath
-	err := jsonwrapper.Decode(&customLimitReader{ctx.Request.Body, maxInboundConfigSize}, &p)
+	err := jsonwrapper.Decode(&limitedreader.Reader{R: ctx.Request.Body, N: maxInboundConfigSize}, &p)
 	if err != nil {
 		a.writeError(ctx, http.StatusBadRequest, err)
 		return
 	}
 
-	err = a.Parent.APIConfigPathsAdd(confName, p)
+	err = a.Parent.APIConfigPathsAdd(a.ctx, confName, p)
 	if err != nil {
-		a.writeError(ctx, http.StatusBadRequest, err)
+		a.writeConfigWriteError(ctx, err)
 		return
 	}
 
@@ -83,19 +85,15 @@ func (a *API) onConfigPathsPatch(ctx *gin.Context) { //nolint:dupl
 	}
 
 	var p conf.OptionalPath
-	err := jsonwrapper.Decode(&customLimitReader{ctx.Request.Body, maxInboundConfigSize}, &p)
+	err := jsonwrapper.Decode(&limitedreader.Reader{R: ctx.Request.Body, N: maxInboundConfigSize}, &p)
 	if err != nil {
 		a.writeError(ctx, http.StatusBadRequest, err)
 		return
 	}
 
-	err = a.Parent.APIConfigPathsPatch(confName, p)
+	err = a.Parent.APIConfigPathsPatch(a.ctx, confName, p)
 	if err != nil {
-		if errors.Is(err, conf.ErrPathNotFound) {
-			a.writePathNotFound(ctx, confName)
-		} else {
-			a.writeError(ctx, http.StatusBadRequest, err)
-		}
+		a.writeConfigWriteError(ctx, err)
 		return
 	}
 
@@ -110,19 +108,15 @@ func (a *API) onConfigPathsReplace(ctx *gin.Context) { //nolint:dupl
 	}
 
 	var p conf.OptionalPath
-	err := jsonwrapper.Decode(&customLimitReader{ctx.Request.Body, maxInboundConfigSize}, &p)
+	err := jsonwrapper.Decode(&limitedreader.Reader{R: ctx.Request.Body, N: maxInboundConfigSize}, &p)
 	if err != nil {
 		a.writeError(ctx, http.StatusBadRequest, err)
 		return
 	}
 
-	err = a.Parent.APIConfigPathsReplace(confName, p)
+	err = a.Parent.APIConfigPathsReplace(a.ctx, confName, p)
 	if err != nil {
-		if errors.Is(err, conf.ErrPathNotFound) {
-			a.writePathNotFound(ctx, confName)
-		} else {
-			a.writeError(ctx, http.StatusBadRequest, err)
-		}
+		a.writeConfigWriteError(ctx, err)
 		return
 	}
 
@@ -136,13 +130,9 @@ func (a *API) onConfigPathsDelete(ctx *gin.Context) {
 		return
 	}
 
-	err := a.Parent.APIConfigPathsDelete(confName)
+	err := a.Parent.APIConfigPathsDelete(a.ctx, confName)
 	if err != nil {
-		if errors.Is(err, conf.ErrPathNotFound) {
-			a.writePathNotFound(ctx, confName)
-		} else {
-			a.writeError(ctx, http.StatusBadRequest, err)
-		}
+		a.writeConfigWriteError(ctx, err)
 		return
 	}
 

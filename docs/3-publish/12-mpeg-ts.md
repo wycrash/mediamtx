@@ -6,7 +6,9 @@
 | **audio** | Opus, MPEG-4 Audio (AAC), MPEG-1/2 Audio (MP3), AC-3  |
 | **other** | KLV                                                   |
 
-The server supports ingesting MPEG-TS streams, shipped over UDP packets, Unix sockets, or HTTP.
+The server supports ingesting MPEG-TS streams, shipped over UDP, Unix sockets, or HTTP.
+
+## UDP
 
 In order to read a UDP MPEG-TS stream, edit `mediamtx.yml` and replace everything inside section `paths` with the following content:
 
@@ -32,6 +34,14 @@ paths:
     source: udp+mpegts://238.0.0.1:1234?interface=eth0
 ```
 
+To listen on every multicast-capable interface, set the `interface` parameter to `all`:
+
+```yml
+paths:
+  mypath:
+    source: udp+mpegts://238.0.0.1:1234?interface=all
+```
+
 It is possible to restrict who can send packets by using the `source` parameter:
 
 ```yml
@@ -41,6 +51,8 @@ paths:
 ```
 
 Some clients that can publish with UDP and MPEG-TS are [FFmpeg](17-ffmpeg.md) and [GStreamer](18-gstreamer.md).
+
+## Unix sockets
 
 Unix sockets are more efficient than UDP packets and can be used as transport by specifying the `unix+mpegts` scheme:
 

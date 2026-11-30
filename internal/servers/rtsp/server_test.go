@@ -1,12 +1,14 @@
-package rtsp
+package rtsp_test
 
 import (
 	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/externalcmd"
+	"github.com/bluenviron/mediamtx/internal/servers/rtsp"
 	"github.com/bluenviron/mediamtx/internal/stream"
 	"github.com/bluenviron/mediamtx/internal/test"
 	"github.com/bluenviron/mediamtx/internal/unit"
@@ -48,6 +51,61 @@ func (p *dummyPath) RemovePublisher(_ defs.PathRemovePublisherReq) {
 }
 
 func (p *dummyPath) RemoveReader(_ defs.PathRemoveReaderReq) {
+}
+
+func TestServerPublishExpiration(t *testing.T) {
+	expiresAt := time.Now().Add(time.Second)
+	pathManager := &test.PathManager{
+		FindPathConfImpl: func(_ defs.PathFindPathConfReq) (*defs.PathFindPathConfRes, error) {
+			return &defs.PathFindPathConfRes{
+				Conf:    &conf.Path{},
+				AuthRes: &auth.Result{User: "somebody", ExpiresAt: &expiresAt},
+			}, nil
+		},
+		AddPublisherImpl: func(req defs.PathAddPublisherReq) (*defs.PathAddPublisherRes, error) {
+			require.True(t, req.AccessRequest.SkipAuth)
+			strm := &stream.Stream{
+				OrigDesc:          req.Desc,
+				WriteQueueSize:    512,
+				UDPMaxPayloadSize: 1462,
+				Parent:            test.NilLogger,
+			}
+			require.NoError(t, strm.Initialize())
+			subStream := &stream.SubStream{Stream: strm, UseRTPPackets: true}
+			require.NoError(t, subStream.Initialize())
+			return &defs.PathAddPublisherRes{Path: &dummyPath{}, SubStream: subStream}, nil
+		},
+	}
+
+	s := &rtsp.Server{
+		Address:        "127.0.0.1:8557",
+		ReadTimeout:    conf.Duration(10 * time.Second),
+		WriteTimeout:   conf.Duration(10 * time.Second),
+		WriteQueueSize: 512,
+		Transports:     conf.RTSPTransports{gortsplib.ProtocolTCP: {}},
+		PathManager:    pathManager,
+		Parent:         test.NilLogger,
+	}
+	require.NoError(t, s.Initialize())
+	defer s.Close()
+
+	source := &gortsplib.Client{}
+	media := test.UniqueMediaH264()
+	require.NoError(t, source.StartRecording("rtsp://127.0.0.1:8557/teststream", &description.Session{
+		Medias: []*description.Media{media},
+	}))
+	defer source.Close()
+
+	list, err := s.APISessionsList()
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+	require.Equal(t, "somebody", list.Items[0].User)
+	require.Equal(t, &expiresAt, list.Items[0].ExpiresAt)
+
+	require.Eventually(t, func() bool {
+		list, err = s.APISessionsList()
+		return err == nil && len(list.Items) == 0
+	}, 3*time.Second, 20*time.Millisecond)
 }
 
 func TestServerPublish(t *testing.T) {
@@ -100,7 +158,10 @@ func TestServerPublish(t *testing.T) {
 								require.True(t, ok)
 							}
 
-							return &defs.PathFindPathConfRes{Conf: &conf.Path{}, User: req.AccessRequest.Credentials.User}, nil
+							return &defs.PathFindPathConfRes{
+								Conf:    &conf.Path{},
+								AuthRes: &auth.Result{User: req.AccessRequest.Credentials.User},
+							}, nil
 						},
 						AddPublisherImpl: func(req defs.PathAddPublisherReq) (*defs.PathAddPublisherRes, error) {
 							require.Equal(t, "teststream", req.AccessRequest.Name)
@@ -110,7 +171,7 @@ func TestServerPublish(t *testing.T) {
 							strm = &stream.Stream{
 								OrigDesc:          req.Desc,
 								WriteQueueSize:    512,
-								RTPMaxPayloadSize: 1450,
+								UDPMaxPayloadSize: 1462,
 								Parent:            test.NilLogger,
 							}
 							err2 := strm.Initialize()
@@ -144,17 +205,17 @@ func TestServerPublish(t *testing.T) {
 						},
 					}
 
-					var authMethods []rtspauth.VerifyMethod
+					var authMethods []rtspauth.Method
 					switch ca {
 					case "basic":
-						authMethods = []rtspauth.VerifyMethod{rtspauth.VerifyMethodBasic}
+						authMethods = []rtspauth.Method{rtspauth.MethodBasic}
 					case "digest":
-						authMethods = []rtspauth.VerifyMethod{rtspauth.VerifyMethodDigestMD5}
+						authMethods = []rtspauth.Method{rtspauth.MethodDigestMD5}
 					default:
-						authMethods = []rtspauth.VerifyMethod{rtspauth.VerifyMethodBasic, rtspauth.VerifyMethodDigestMD5}
+						authMethods = []rtspauth.Method{rtspauth.MethodBasic, rtspauth.MethodDigestMD5}
 					}
 
-					s := &Server{
+					s := &rtsp.Server{
 						Address:        "127.0.0.1:8557",
 						AuthMethods:    authMethods,
 						ReadTimeout:    conf.Duration(10 * time.Second),
@@ -215,15 +276,13 @@ func TestServerPublish(t *testing.T) {
 					defer source.Close()
 
 					err = source.WritePacketRTP(media0, &rtp.Packet{
-						Header: rtp.Header{
-							Version:        2,
-							Marker:         true,
-							PayloadType:    96,
-							SequenceNumber: 123,
-							Timestamp:      45343,
-							SSRC:           563423,
-						},
-						Payload: []byte{5, 2, 3, 4},
+						Version:        2,
+						Marker:         true,
+						PayloadType:    96,
+						SequenceNumber: 123,
+						Timestamp:      45343,
+						SSRC:           563423,
+						Payload:        []byte{5, 2, 3, 4},
 					})
 					require.NoError(t, err)
 
@@ -231,6 +290,12 @@ func TestServerPublish(t *testing.T) {
 
 					list, err := s.APISessionsList()
 					require.NoError(t, err)
+
+					profile := "AVP"
+					if encrypt == "tls" {
+						profile = "SAVP"
+					}
+
 					require.Equal(t, &defs.APIRTSPSessionList{
 						Items: []defs.APIRTSPSession{
 							{
@@ -253,13 +318,10 @@ func TestServerPublish(t *testing.T) {
 								RTPPacketsReceived:        list.Items[0].RTPPacketsReceived,
 								RTCPPacketsReceived:       list.Items[0].RTCPPacketsReceived,
 								RTCPPacketsInError:        list.Items[0].RTCPPacketsInError,
+								TransportProtocol:         new("TCP"),
+								TransportProfile:          new(profile),
 								Transport:                 new("TCP"),
-								Profile: func() *string {
-									if encrypt == "tls" {
-										return new("SAVP")
-									}
-									return new("AVP")
-								}(),
+								Profile:                   new(profile),
 							},
 						},
 					}, list)
@@ -286,7 +348,7 @@ func TestServerPublishMPEGTS(t *testing.T) {
 		FindPathConfImpl: func(req defs.PathFindPathConfReq) (*defs.PathFindPathConfRes, error) {
 			require.Equal(t, "teststream", req.AccessRequest.Name)
 			require.Equal(t, "param=value", req.AccessRequest.Query)
-			return &defs.PathFindPathConfRes{Conf: pathConf}, nil
+			return &defs.PathFindPathConfRes{Conf: pathConf, AuthRes: &auth.Result{}}, nil
 		},
 		AddPublisherImpl: func(req defs.PathAddPublisherReq) (*defs.PathAddPublisherRes, error) {
 			require.Equal(t, "teststream", req.AccessRequest.Name)
@@ -294,7 +356,7 @@ func TestServerPublishMPEGTS(t *testing.T) {
 			require.True(t, req.AccessRequest.SkipAuth)
 			require.False(t, req.UseRTPPackets)
 			require.True(t, req.ReplaceNTP)
-			require.Same(t, pathConf, req.ConfToCompare)
+			require.Same(t, pathConf, req.ConfToMatch)
 			require.Equal(t, &description.Session{Medias: []*description.Media{{
 				Type: description.MediaTypeVideo,
 				Formats: []format.Format{&format.H264{
@@ -306,7 +368,7 @@ func TestServerPublishMPEGTS(t *testing.T) {
 			strm = &stream.Stream{
 				OrigDesc:          req.Desc,
 				WriteQueueSize:    512,
-				RTPMaxPayloadSize: 1450,
+				UDPMaxPayloadSize: 1462,
 				Parent:            test.NilLogger,
 			}
 			err := strm.Initialize()
@@ -344,7 +406,7 @@ func TestServerPublishMPEGTS(t *testing.T) {
 		},
 	}
 
-	s := &Server{
+	s := &rtsp.Server{
 		Address:        "127.0.0.1:8557",
 		ReadTimeout:    conf.Duration(10 * time.Second),
 		WriteTimeout:   conf.Duration(10 * time.Second),
@@ -424,7 +486,7 @@ func TestServerRead(t *testing.T) {
 			strm := &stream.Stream{
 				OrigDesc:          desc,
 				WriteQueueSize:    512,
-				RTPMaxPayloadSize: 1450,
+				UDPMaxPayloadSize: 1462,
 				Parent:            test.NilLogger,
 			}
 			err := strm.Initialize()
@@ -481,21 +543,25 @@ func TestServerRead(t *testing.T) {
 						require.True(t, ok)
 					}
 
-					return &defs.PathAddReaderRes{Path: &dummyPath{}, User: req.AccessRequest.Credentials.User, Stream: strm}, nil
+					return &defs.PathAddReaderRes{
+						Path:    &dummyPath{},
+						AuthRes: &auth.Result{User: req.AccessRequest.Credentials.User},
+						Stream:  strm,
+					}, nil
 				},
 			}
 
-			var authMethods []rtspauth.VerifyMethod
+			var authMethods []rtspauth.Method
 			switch ca {
 			case "basic":
-				authMethods = []rtspauth.VerifyMethod{rtspauth.VerifyMethodBasic}
+				authMethods = []rtspauth.Method{rtspauth.MethodBasic}
 			case "digest":
-				authMethods = []rtspauth.VerifyMethod{rtspauth.VerifyMethodDigestMD5}
+				authMethods = []rtspauth.Method{rtspauth.MethodDigestMD5}
 			default:
-				authMethods = []rtspauth.VerifyMethod{rtspauth.VerifyMethodBasic, rtspauth.VerifyMethodDigestMD5}
+				authMethods = []rtspauth.Method{rtspauth.MethodBasic, rtspauth.MethodDigestMD5}
 			}
 
-			s := &Server{
+			s := &rtsp.Server{
 				Address:        "127.0.0.1:8557",
 				AuthMethods:    authMethods,
 				ReadTimeout:    conf.Duration(10 * time.Second),
@@ -531,14 +597,12 @@ func TestServerRead(t *testing.T) {
 
 			reader.OnPacketRTPAny(func(_ *description.Media, _ format.Format, p *rtp.Packet) {
 				require.Equal(t, &rtp.Packet{
-					Header: rtp.Header{
-						Version:        2,
-						Marker:         true,
-						PayloadType:    96,
-						SequenceNumber: p.SequenceNumber,
-						Timestamp:      p.Timestamp,
-						SSRC:           p.SSRC,
-					},
+					Version:        2,
+					Marker:         true,
+					PayloadType:    96,
+					SequenceNumber: p.SequenceNumber,
+					Timestamp:      p.Timestamp,
+					SSRC:           p.SSRC,
 					Payload: []byte{
 						0x18, 0x00, 0x19, 0x67, 0x42, 0xc0, 0x28, 0xd9,
 						0x00, 0x78, 0x02, 0x27, 0xe5, 0x84, 0x00, 0x00,
@@ -586,6 +650,8 @@ func TestServerRead(t *testing.T) {
 						RTPPacketsReceived:  list.Items[0].RTPPacketsReceived,
 						RTPPacketsSent:      list.Items[0].RTPPacketsSent,
 						RTCPPacketsSent:     list.Items[0].RTCPPacketsSent,
+						TransportProtocol:   new("TCP"),
+						TransportProfile:    new("AVP"),
 						Transport:           new("TCP"),
 						Profile:             new("AVP"),
 					},
@@ -603,7 +669,7 @@ func TestServerRedirect(t *testing.T) {
 			strm := &stream.Stream{
 				OrigDesc:          desc,
 				WriteQueueSize:    512,
-				RTPMaxPayloadSize: 1450,
+				UDPMaxPayloadSize: 1462,
 				Parent:            test.NilLogger,
 			}
 			err := strm.Initialize()
@@ -645,9 +711,9 @@ func TestServerRedirect(t *testing.T) {
 				},
 			}
 
-			s := &Server{
+			s := &rtsp.Server{
 				Address:        "127.0.0.1:8557",
-				AuthMethods:    []rtspauth.VerifyMethod{rtspauth.VerifyMethodBasic},
+				AuthMethods:    []rtspauth.Method{rtspauth.MethodBasic},
 				ReadTimeout:    conf.Duration(10 * time.Second),
 				WriteTimeout:   conf.Duration(10 * time.Second),
 				WriteQueueSize: 512,
@@ -690,7 +756,7 @@ func TestAuthError(t *testing.T) {
 		},
 	}
 
-	s := &Server{
+	s := &rtsp.Server{
 		Address:        "127.0.0.1:8557",
 		ReadTimeout:    conf.Duration(10 * time.Second),
 		WriteTimeout:   conf.Duration(10 * time.Second),
@@ -716,4 +782,156 @@ func TestAuthError(t *testing.T) {
 
 	_, _, err = reader.Describe(u)
 	require.EqualError(t, err, "bad status code: 401 (Unauthorized)")
+}
+
+func TestServerAPISessionsKickConcurrent(t *testing.T) {
+	pathManager := &test.PathManager{
+		FindPathConfImpl: func(defs.PathFindPathConfReq) (*defs.PathFindPathConfRes, error) {
+			return &defs.PathFindPathConfRes{Conf: &conf.Path{}, AuthRes: &auth.Result{}}, nil
+		},
+	}
+
+	s := &rtsp.Server{
+		Address:        "127.0.0.1:8557",
+		ReadTimeout:    conf.Duration(10 * time.Second),
+		WriteTimeout:   conf.Duration(10 * time.Second),
+		WriteQueueSize: 512,
+		PathManager:    pathManager,
+		Parent:         test.NilLogger,
+	}
+	err := s.Initialize()
+	require.NoError(t, err)
+	defer s.Close()
+
+	for range 20 {
+		var u *base.URL
+		u, err = base.ParseURL("rtsp://127.0.0.1:8557/teststream")
+		require.NoError(t, err)
+		source := &gortsplib.Client{Scheme: u.Scheme, Host: u.Host}
+		err = source.Start()
+		require.NoError(t, err)
+
+		_, err = source.Announce(u, &description.Session{Medias: []*description.Media{test.MediaH264}})
+		require.NoError(t, err)
+
+		var list *defs.APIRTSPSessionList
+		list, err = s.APISessionsList()
+		require.NoError(t, err)
+		require.Len(t, list.Items, 1)
+		id := list.Items[0].ID
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		kickResults := make(chan error, 2)
+		for range 10 {
+			wg.Go(func() {
+				<-start
+				_, _ = s.APISessionsList()
+				_, _ = s.APISessionsGet(id)
+			})
+		}
+		for range 2 {
+			wg.Go(func() {
+				<-start
+				kickResults <- s.APISessionsKick(id)
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(kickResults)
+
+		kicked, notFound := 0, 0
+		for err := range kickResults {
+			switch {
+			case err == nil:
+				kicked++
+			case errors.Is(err, rtsp.ErrSessionNotFound):
+				notFound++
+			default:
+				require.NoError(t, err)
+			}
+		}
+		require.Equal(t, 1, kicked)
+		require.Equal(t, 1, notFound)
+
+		list, err = s.APISessionsList()
+		require.NoError(t, err)
+		require.Empty(t, list.Items)
+		require.ErrorIs(t, s.APISessionsKick(id), rtsp.ErrSessionNotFound)
+		source.Close()
+	}
+}
+
+type dummyPathWithReaderRemoved struct {
+	dummyPath
+	readerRemoved chan struct{}
+}
+
+func (p *dummyPathWithReaderRemoved) RemoveReader(_ defs.PathRemoveReaderReq) {
+	close(p.readerRemoved)
+}
+
+func TestServerReadSetupRejected(t *testing.T) {
+	desc := &description.Session{Medias: []*description.Media{test.MediaH264}}
+
+	strm := &stream.Stream{
+		OrigDesc:          desc,
+		WriteQueueSize:    512,
+		UDPMaxPayloadSize: 1462,
+		Parent:            test.NilLogger,
+	}
+	err := strm.Initialize()
+	require.NoError(t, err)
+	defer strm.Close()
+
+	pa := &dummyPathWithReaderRemoved{readerRemoved: make(chan struct{})}
+
+	pathManager := &test.PathManager{
+		AddReaderImpl: func(_ defs.PathAddReaderReq) (*defs.PathAddReaderRes, error) {
+			return &defs.PathAddReaderRes{
+				Path:    pa,
+				AuthRes: &auth.Result{},
+				Stream:  strm,
+			}, nil
+		},
+	}
+
+	s := &rtsp.Server{
+		Address:        "127.0.0.1:8557",
+		AuthMethods:    []rtspauth.Method{rtspauth.MethodBasic},
+		ReadTimeout:    conf.Duration(10 * time.Second),
+		WriteTimeout:   conf.Duration(10 * time.Second),
+		WriteQueueSize: 512,
+		Transports:     conf.RTSPTransports{gortsplib.ProtocolTCP: {}},
+		PathManager:    pathManager,
+		Parent:         test.NilLogger,
+	}
+	err = s.Initialize()
+	require.NoError(t, err)
+	defer s.Close()
+
+	nconn, err := net.Dial("tcp", "127.0.0.1:8557")
+	require.NoError(t, err)
+	defer nconn.Close()
+
+	// the path is valid, so the reader is added,
+	// but the track doesn't exist, so the request is rejected.
+	_, err = nconn.Write([]byte("SETUP rtsp://127.0.0.1:8557/teststream/trackID=99 RTSP/1.0\r\n" +
+		"CSeq: 1\r\n" +
+		"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n" +
+		"\r\n"))
+	require.NoError(t, err)
+
+	var res base.Response
+	err = res.Unmarshal(bufio.NewReader(nconn))
+	require.NoError(t, err)
+	require.Equal(t, base.StatusBadRequest, res.StatusCode)
+
+	nconn.Close()
+
+	select {
+	case <-pa.readerRemoved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader was not removed from the path")
+	}
 }

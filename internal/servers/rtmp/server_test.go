@@ -1,4 +1,4 @@
-package rtmp
+package rtmp_test
 
 import (
 	"context"
@@ -19,6 +19,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/externalcmd"
+	"github.com/bluenviron/mediamtx/internal/servers/rtmp"
 	"github.com/bluenviron/mediamtx/internal/stream"
 	"github.com/bluenviron/mediamtx/internal/test"
 	"github.com/bluenviron/mediamtx/internal/unit"
@@ -42,6 +43,56 @@ func (p *dummyPath) RemovePublisher(_ defs.PathRemovePublisherReq) {
 }
 
 func (p *dummyPath) RemoveReader(_ defs.PathRemoveReaderReq) {
+}
+
+func TestServerReadExpiration(t *testing.T) {
+	desc := &description.Session{Medias: []*description.Media{test.MediaH264}}
+	strm := &stream.Stream{
+		OrigDesc:          desc,
+		WriteQueueSize:    512,
+		UDPMaxPayloadSize: 1462,
+		Parent:            test.NilLogger,
+	}
+	require.NoError(t, strm.Initialize())
+
+	pathManager := &test.PathManager{
+		AddReaderImpl: func(_ defs.PathAddReaderReq) (*defs.PathAddReaderRes, error) {
+			expiresAt := time.Now().Add(time.Second)
+			return &defs.PathAddReaderRes{
+				Path:    &dummyPath{},
+				Stream:  strm,
+				AuthRes: &auth.Result{ExpiresAt: &expiresAt},
+			}, nil
+		},
+	}
+	s := &rtmp.Server{
+		Address:      "127.0.0.1:1939",
+		ReadTimeout:  conf.Duration(10 * time.Second),
+		WriteTimeout: conf.Duration(10 * time.Second),
+		PathManager:  pathManager,
+		Parent:       test.NilLogger,
+	}
+	require.NoError(t, s.Initialize())
+	defer s.Close()
+
+	u, err := url.Parse("rtmp://127.0.0.1:1939/teststream")
+	require.NoError(t, err)
+	client := &gortmplib.Client{URL: u}
+	require.NoError(t, client.Initialize(context.Background()))
+	defer client.Close()
+
+	require.Eventually(t, func() bool {
+		list, listErr := s.APIConnsList()
+		return listErr == nil && len(list.Items) == 1 && list.Items[0].State == defs.APIRTMPConnStateRead
+	}, time.Second, 10*time.Millisecond)
+	list, err := s.APIConnsList()
+	require.NoError(t, err)
+	require.NotNil(t, list.Items[0].ExpiresAt)
+
+	require.Eventually(t, func() bool {
+		list, err = s.APIConnsList()
+		return err == nil && len(list.Items) == 0
+	}, 3*time.Second, 20*time.Millisecond)
 }
 
 func TestAuthError(t *testing.T) {
@@ -79,7 +130,7 @@ func TestAuthError(t *testing.T) {
 						}
 					}
 
-					s := &Server{
+					s := &rtmp.Server{
 						Address:             "127.0.0.1:1939",
 						ReadTimeout:         conf.Duration(10 * time.Second),
 						WriteTimeout:        conf.Duration(10 * time.Second),
@@ -152,7 +203,9 @@ func TestServerPublish(t *testing.T) {
 						require.Equal(t, "myuser", req.AccessRequest.Credentials.User)
 						require.Equal(t, "mypass", req.AccessRequest.Credentials.Pass)
 
-						return &defs.PathFindPathConfRes{User: req.AccessRequest.Credentials.User}, nil
+						return &defs.PathFindPathConfRes{
+							AuthRes: &auth.Result{User: req.AccessRequest.Credentials.User},
+						}, nil
 					},
 					AddPublisherImpl: func(req defs.PathAddPublisherReq) (*defs.PathAddPublisherRes, error) {
 						require.Equal(t, "teststream", req.AccessRequest.Name)
@@ -162,7 +215,7 @@ func TestServerPublish(t *testing.T) {
 						strm = &stream.Stream{
 							OrigDesc:          req.Desc,
 							WriteQueueSize:    512,
-							RTPMaxPayloadSize: 1450,
+							UDPMaxPayloadSize: 1462,
 							Parent:            test.NilLogger,
 						}
 						err2 := strm.Initialize()
@@ -209,7 +262,7 @@ func TestServerPublish(t *testing.T) {
 					},
 				}
 
-				s := &Server{
+				s := &rtmp.Server{
 					Address:             "127.0.0.1:1939",
 					ReadTimeout:         conf.Duration(10 * time.Second),
 					WriteTimeout:        conf.Duration(10 * time.Second),
@@ -342,7 +395,7 @@ func TestServerRead(t *testing.T) {
 			strm := &stream.Stream{
 				OrigDesc:          desc,
 				WriteQueueSize:    512,
-				RTPMaxPayloadSize: 1450,
+				UDPMaxPayloadSize: 1462,
 				Parent:            test.NilLogger,
 			}
 			err := strm.Initialize()
@@ -361,11 +414,15 @@ func TestServerRead(t *testing.T) {
 					require.Equal(t, "user=myuser&pass=mypass&param=value", req.AccessRequest.Query)
 					require.Equal(t, "myuser", req.AccessRequest.Credentials.User)
 					require.Equal(t, "mypass", req.AccessRequest.Credentials.Pass)
-					return &defs.PathAddReaderRes{Path: &dummyPath{}, User: req.AccessRequest.Credentials.User, Stream: strm}, nil
+					return &defs.PathAddReaderRes{
+						Path:    &dummyPath{},
+						AuthRes: &auth.Result{User: req.AccessRequest.Credentials.User},
+						Stream:  strm,
+					}, nil
 				},
 			}
 
-			s := &Server{
+			s := &rtmp.Server{
 				Address:             "127.0.0.1:1939",
 				ReadTimeout:         conf.Duration(10 * time.Second),
 				WriteTimeout:        conf.Duration(10 * time.Second),
@@ -476,6 +533,12 @@ func TestServerRead(t *testing.T) {
 					},
 				},
 			}, list)
+
+			conn.Close()
+			require.Eventually(t, func() bool {
+				list2, listErr2 := s.APIConnsList()
+				return listErr2 == nil && len(list2.Items) == 0
+			}, 5*time.Second, 10*time.Millisecond)
 		})
 	}
 }

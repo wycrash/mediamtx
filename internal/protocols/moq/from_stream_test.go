@@ -1,6 +1,7 @@
-package moq
+package moq_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/protocols/moq"
 	"github.com/bluenviron/mediamtx/internal/protocols/moq/catalog"
 )
 
@@ -28,6 +30,14 @@ func TestFromStream(t *testing.T) {
 		ChannelConfig: 2,
 	}
 	mpeg4Enc, err := mpeg4Config.Marshal()
+	require.NoError(t, err)
+
+	mpeg4Config71 := &mpeg4audio.AudioSpecificConfig{
+		Type:          2,
+		SampleRate:    48000,
+		ChannelConfig: 7,
+	}
+	mpeg4Enc71, err := mpeg4Config71.Marshal()
 	require.NoError(t, err)
 
 	desc := &description.Session{
@@ -58,10 +68,16 @@ func TestFromStream(t *testing.T) {
 				SampleRate:   44100,
 				ChannelCount: 2,
 			}}},
+			{Formats: []format.Format{&format.MPEG4Audio{
+				Config:           mpeg4Config71,
+				SizeLength:       13,
+				IndexLength:      3,
+				IndexDeltaLength: 3,
+			}}},
 		},
 	}
 
-	cat, _, err := FromStream(desc, desc)
+	cat, _, err := moq.FromStream(desc, desc)
 	require.NoError(t, err)
 
 	require.Equal(t, &catalog.Catalog{
@@ -149,6 +165,15 @@ func TestFromStream(t *testing.T) {
 				Channels:   2,
 				ClockRate:  44100,
 			},
+			{
+				Name:       "10",
+				Packaging:  "loc",
+				IsLive:     true,
+				Codec:      "mp4a.40.2",
+				Samplerate: 48000,
+				Channels:   8,
+				InitData:   base64.StdEncoding.EncodeToString(mpeg4Enc71),
+			},
 		},
 	}, cat)
 }
@@ -165,7 +190,7 @@ func TestFromStreamH264InitData(t *testing.T) {
 		}},
 	}
 
-	cat, _, err := FromStream(desc, desc)
+	cat, _, err := moq.FromStream(desc, desc)
 	require.NoError(t, err)
 	require.Equal(t, "avc1.42c028", cat.Tracks[0].Codec)
 	require.Equal(t, 90000, cat.Tracks[0].ClockRate)
@@ -173,8 +198,6 @@ func TestFromStreamH264InitData(t *testing.T) {
 
 	avcC, err := base64.StdEncoding.DecodeString(cat.Tracks[0].InitData)
 	require.NoError(t, err)
-	sps, pps, err := parseAvcC(avcC)
-	require.NoError(t, err)
-	require.Equal(t, []byte{0x67, 0x42, 0xc0, 0x28, 0x00}, sps)
-	require.Equal(t, []byte{0x08, 0x06, 0x07, 0x08}, pps)
+	require.True(t, bytes.Contains(avcC, []byte{0x67, 0x42, 0xc0, 0x28, 0x00}))
+	require.True(t, bytes.Contains(avcC, []byte{0x08, 0x06, 0x07, 0x08}))
 }

@@ -23,10 +23,6 @@ import (
 const (
 	sessionCookieName     = "hlsSession"
 	sessionQueryParamName = "session"
-	// Keep sessions long enough for VLC / slow players that refresh media
-	// playlists infrequently; expired sessions caused HTTP 401 mid-playback.
-	sessionCloseAfter    = 5 * time.Minute
-	sessionCleanupPeriod = sessionCloseAfter / 3
 )
 
 // this prevents directory traversal.
@@ -55,6 +51,7 @@ type instanceParent interface {
 }
 
 type muxerInstance struct {
+	lastRequestTime *atomic.Int64
 	variant         conf.HLSVariant
 	segmentCount    int
 	segmentDuration conf.Duration
@@ -178,6 +175,8 @@ func (mi *muxerInstance) runInner() error {
 }
 
 func (mi *muxerInstance) handleRequest(ctx *gin.Context, isCDN bool) {
+	mi.lastRequestTime.Store(time.Now().UnixNano())
+
 	w := ctx.Writer
 
 	if !isCDN {

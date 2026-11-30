@@ -1,11 +1,25 @@
 package conf
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func createTempFile(t *testing.T, byts []byte) string {
+	t.Helper()
+
+	tmpf, err := os.CreateTemp(t.TempDir(), "rtsp-")
+	require.NoError(t, err)
+	defer tmpf.Close()
+
+	_, err = tmpf.Write(byts)
+	require.NoError(t, err)
+
+	return tmpf.Name()
+}
 
 func TestRecordPathRel(t *testing.T) {
 	require.Equal(t, "%path/%Y-%m-%d_%H-%M-%S-%f", RecordPathRel("%path/%Y-%m-%d_%H-%M-%S-%f"))

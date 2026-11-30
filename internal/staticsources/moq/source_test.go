@@ -1,7 +1,6 @@
 package moq_test
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -9,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -25,22 +23,20 @@ import (
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/protocols/httpp3"
-	protomoq "github.com/bluenviron/mediamtx/internal/protocols/moq"
 	"github.com/bluenviron/mediamtx/internal/protocols/moq/catalog"
+	"github.com/bluenviron/mediamtx/internal/protocols/moq/conn"
 	"github.com/bluenviron/mediamtx/internal/protocols/moq/controlmessage"
 	"github.com/bluenviron/mediamtx/internal/protocols/moq/parameter"
 	"github.com/bluenviron/mediamtx/internal/protocols/moq/property"
+	"github.com/bluenviron/mediamtx/internal/protocols/moq/rawconn"
 	"github.com/bluenviron/mediamtx/internal/protocols/moq/subgroup"
+	"github.com/bluenviron/mediamtx/internal/protocols/moq/version"
 	ssmoq "github.com/bluenviron/mediamtx/internal/staticsources/moq"
 	"github.com/bluenviron/mediamtx/internal/test"
 	"github.com/bluenviron/mediamtx/internal/unit"
 )
 
-const testVersion = defs.APIMoQVersionDraft19
-
-func isSubGroupStream(b byte) bool {
-	return (b & 0x90) == 0x10
-}
+const testVersion = version.Draft19
 
 type testMoqServer struct {
 	address            string
@@ -92,7 +88,7 @@ func (s *testMoqServer) initializeQUIC(t *testing.T) {
 
 	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{string(testVersion)},
+		NextProtos:   []string{testVersion.String()},
 	}, &quic.Config{EnableDatagrams: true})
 	require.NoError(t, err)
 
@@ -109,7 +105,12 @@ func (s *testMoqServer) initializeQUIC(t *testing.T) {
 				return
 			}
 
-			go s.runSession(&protomoq.ConnQUIC{Conn: acceptedConn})
+			go s.runSession(&conn.Conn{
+				Raw:     &rawconn.QUIC{Conn: acceptedConn},
+				Server:  true,
+				Version: version.Draft19,
+				Log:     test.NilLogger,
+			})
 		}
 	}()
 }
@@ -132,19 +133,24 @@ func (s *testMoqServer) initializeWebTransport(t *testing.T) {
 		}
 
 		offered := r.Header.Get("WT-Available-Protocols")
-		if !strings.Contains(offered, string(testVersion)) {
+		if !strings.Contains(offered, testVersion.String()) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
 
-		w.Header().Set("WT-Protocol", `"`+string(testVersion)+`"`)
+		w.Header().Set("WT-Protocol", `"`+testVersion.String()+`"`)
 
 		session, err := h3s.Upgrade(w, r)
 		if err != nil {
 			return
 		}
 
-		go s.runSession(&protomoq.ConnWebTransport{Session: session})
+		go s.runSession(&conn.Conn{
+			Raw:     &rawconn.WebTransport{Session: session},
+			Server:  true,
+			Version: version.Draft19,
+			Log:     test.NilLogger,
+		})
 	})
 
 	err := h3s.Initialize()
@@ -155,7 +161,7 @@ func (s *testMoqServer) initializeWebTransport(t *testing.T) {
 	s.closeFunc = h3s.Close
 }
 
-func (s *testMoqServer) runSession(c protomoq.Conn) {
+func (s *testMoqServer) runSession(c *conn.Conn) {
 	defer c.CloseWithError(0, "")
 
 	eg, egCtx := errgroup.WithContext(s.ctx)
@@ -193,15 +199,14 @@ func (s *testMoqServer) runSession(c protomoq.Conn) {
 		}
 		defer setupWriter.Close() //nolint:errcheck
 
-		_, err = setupWriter.Write(controlmessage.Setup{}.Marshal())
-		return err
+		return setupWriter.WriteMessage(&controlmessage.Setup{})
 	})
 
 	eg.Wait() //nolint:errcheck
 }
 
-func (s *testMoqServer) handleBidiStream(bidi io.ReadWriteCloser, c protomoq.Conn) error {
-	msg, err := controlmessage.Read(bidi)
+func (s *testMoqServer) handleBidiStream(bidi *conn.ControlStream, c *conn.Conn) error {
+	msg, err := bidi.ReadMessage()
 	if err != nil {
 		return err
 	}
@@ -218,7 +223,7 @@ func (s *testMoqServer) handleBidiStream(bidi io.ReadWriteCloser, c protomoq.Con
 
 	var payload []byte
 	switch sub.TrackName {
-	case ".catalog":
+	case "catalog":
 		payload, err = catalogPayload()
 		if err != nil {
 			return err
@@ -234,7 +239,7 @@ func (s *testMoqServer) handleBidiStream(bidi io.ReadWriteCloser, c protomoq.Con
 		return fmt.Errorf("unknown track")
 	}
 
-	_, err = bidi.Write(controlmessage.SubscribeOk{TrackAlias: sub.RequestID}.Marshal())
+	err = bidi.WriteMessage(&controlmessage.SubscribeOk{TrackAlias: sub.RequestID})
 	if err != nil {
 		return err
 	}
@@ -243,24 +248,23 @@ func (s *testMoqServer) handleBidiStream(bidi io.ReadWriteCloser, c protomoq.Con
 		s.writeSubGroup(c, sub.TrackName, sub.RequestID, payload) //nolint:errcheck
 	}()
 
-	bidi.Close()              //nolint:errcheck
-	io.Copy(io.Discard, bidi) //nolint:errcheck
+	bidi.Close() //nolint:errcheck
+	bidi.Drain() //nolint:errcheck
 
 	return nil
 }
 
-func (s *testMoqServer) handleUniStream(uni io.Reader) error {
-	br := bufio.NewReader(uni)
-	firstByte, err := br.Peek(1)
+func (s *testMoqServer) handleUniStream(uni *conn.IncomingUniStream) error {
+	isSubGroup, err := uni.IsSubGroup()
 	if err != nil {
 		return err
 	}
 
-	if isSubGroupStream(firstByte[0]) {
+	if isSubGroup {
 		return fmt.Errorf("unexpected sub-group stream on uni stream")
 	}
 
-	msg, err := controlmessage.Read(br)
+	msg, err := uni.ReadMessage()
 	if err != nil {
 		return err
 	}
@@ -302,7 +306,7 @@ func (s *testMoqServer) checkAuthorization(params parameter.Parameters) error {
 	return nil
 }
 
-func (s *testMoqServer) writeSubGroup(c protomoq.Conn, trackName string, trackAlias uint64, payload []byte) error {
+func (s *testMoqServer) writeSubGroup(c *conn.Conn, trackName string, trackAlias uint64, payload []byte) error {
 	uni, err := c.OpenUniStreamSync(s.ctx)
 	if err != nil {
 		return err
@@ -320,14 +324,13 @@ func (s *testMoqServer) writeSubGroup(c protomoq.Conn, trackName string, trackAl
 		}},
 	}
 
-	if trackName != ".catalog" {
+	if trackName != "catalog" {
 		ts := property.Timestamp(0)
 		sg.Header.HasProperties = true
 		sg.Objects[0].Properties = property.Properties{&ts}
 	}
 
-	_, err = uni.Write(sg.Marshal())
-	return err
+	return uni.WriteSubGroup(sg)
 }
 
 func (s *testMoqServer) Close() {
@@ -439,6 +442,8 @@ func TestSource(t *testing.T) {
 				resolved += "?key=value"
 			}
 
+			reloadConf := make(chan *conf.Path)
+
 			sourceErr := make(chan error, 1)
 			go func() {
 				sourceErr <- so.Run(defs.StaticSourceRunParams{
@@ -448,7 +453,7 @@ func TestSource(t *testing.T) {
 						MoQTransport:      ca.transport,
 						SourceFingerprint: server.fingerprint,
 					},
-					ReloadConf: make(chan *conf.Path),
+					ReloadConf: reloadConf,
 				})
 			}()
 
@@ -468,6 +473,16 @@ func TestSource(t *testing.T) {
 
 			case <-ctx.Done():
 				t.Fatal("timeout waiting for unit")
+			}
+
+			// the source must be listening on ReloadConf
+			// and must not exit when the configuration is reloaded
+			reloadConf <- nil
+
+			select {
+			case err := <-sourceErr:
+				t.Fatalf("source exited after a configuration reload: %v", err)
+			case <-time.After(500 * time.Millisecond):
 			}
 
 			cancel()

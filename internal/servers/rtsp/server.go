@@ -86,14 +86,17 @@ type serverPathManager interface {
 
 type serverParent interface {
 	logger.Writer
+	OnFatalError(context.Context, error)
 }
 
 // Server is a RTSP server.
 type Server struct {
 	Address             string
-	AuthMethods         []auth.VerifyMethod
+	AuthMethods         []auth.Method
 	DumpPackets         bool
 	UDPReadBufferSize   uint
+	UDPWriteBufferSize  uint
+	UDPMaxPayloadSize   int
 	ReadTimeout         conf.Duration
 	WriteTimeout        conf.Duration
 	WriteQueueSize      int
@@ -135,13 +138,15 @@ func (s *Server) Initialize() error {
 	s.sessions = make(map[*gortsplib.ServerSession]*session)
 
 	s.srv = &gortsplib.Server{
-		Handler:           s,
-		ReadTimeout:       time.Duration(s.ReadTimeout),
-		WriteTimeout:      time.Duration(s.WriteTimeout),
-		UDPReadBufferSize: int(s.UDPReadBufferSize),
-		WriteQueueSize:    s.WriteQueueSize,
-		RTSPAddress:       s.Address,
-		AuthMethods:       s.AuthMethods,
+		Handler:            s,
+		ReadTimeout:        time.Duration(s.ReadTimeout),
+		WriteTimeout:       time.Duration(s.WriteTimeout),
+		UDPReadBufferSize:  int(s.UDPReadBufferSize),
+		UDPWriteBufferSize: int(s.UDPWriteBufferSize),
+		WriteQueueSize:     s.WriteQueueSize,
+		MaxPacketSize:      s.UDPMaxPayloadSize,
+		RTSPAddress:        s.Address,
+		AuthMethods:        s.AuthMethods,
 	}
 
 	if _, ok := s.RTSPTransports[gortsplib.ProtocolUDP]; ok {
@@ -314,12 +319,15 @@ func (s *Server) run() {
 outer:
 	select {
 	case err := <-serverErr:
-		s.Log(logger.Error, "%s", err)
+		if s.ctx.Err() == nil {
+			s.Log(logger.Error, "%s", err)
+			s.Parent.OnFatalError(s.ctx, err)
+		}
 		break outer
 
 	case <-s.ctx.Done():
 		s.srv.Close()
-		<-serverErr
+		<-serverErr //nolint:errcheck
 		break outer
 	}
 
@@ -353,9 +361,10 @@ func (s *Server) OnConnOpen(ctx *gortsplib.ServerHandlerOnConnOpenCtx) {
 // OnConnClose implements gortsplib.ServerHandlerOnConnClose.
 func (s *Server) OnConnClose(ctx *gortsplib.ServerHandlerOnConnCloseCtx) {
 	s.mutex.Lock()
-	c := s.conns[ctx.Conn]
 	delete(s.conns, ctx.Conn)
 	s.mutex.Unlock()
+
+	c := ctx.Conn.UserData().(*conn)
 	c.onClose(ctx.Error)
 }
 
@@ -530,6 +539,27 @@ func (s *Server) APIConnsGet(uuid uuid.UUID) (*defs.APIRTSPConn, error) {
 	return conn.apiItem(), nil
 }
 
+// APIConnsKick implements defs.APIRTSPServer.
+func (s *Server) APIConnsKick(uuid uuid.UUID) error {
+	select {
+	case <-s.ctx.Done():
+		return fmt.Errorf("terminated")
+	default:
+	}
+
+	s.mutex.Lock()
+	c := s.findConnByUUID(uuid)
+	if c == nil {
+		s.mutex.Unlock()
+		return ErrConnNotFound
+	}
+	delete(s.conns, c.rconn)
+	s.mutex.Unlock()
+
+	c.rconn.Close()
+	return nil
+}
+
 // APISessionsList implements defs.APIRTSPServer.
 func (s *Server) APISessionsList() (*defs.APIRTSPSessionList, error) {
 	select {
@@ -583,16 +613,16 @@ func (s *Server) APISessionsKick(uuid uuid.UUID) error {
 	default:
 	}
 
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
+	s.mutex.Lock()
 	key, sx := s.findSessionByUUID(uuid)
 	if sx == nil {
+		s.mutex.Unlock()
 		return ErrSessionNotFound
 	}
+	delete(s.sessions, key)
+	s.mutex.Unlock()
 
 	sx.Close()
-	delete(s.sessions, key)
 	sx.onClose(liberrors.ErrServerTerminated{})
 	return nil
 }

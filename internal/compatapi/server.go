@@ -24,7 +24,7 @@ import (
 )
 
 type serverAuthManager interface {
-	Authenticate(req *auth.Request) (string, *auth.Error)
+	Authenticate(req *auth.Request) (*auth.Result, *auth.Error)
 }
 
 type pathAPIGetter interface {
@@ -749,7 +749,7 @@ func playlistAuthQuery(ctx *gin.Context) string {
 		out.Set("jwt", t)
 	}
 	if len(out) == 0 {
-		creds := httpp.Credentials(ctx.Request)
+		creds := httpCredentials(ctx.Request)
 		if creds != nil && creds.Token != "" {
 			out.Set("token", creds.Token)
 		}
@@ -763,18 +763,24 @@ func playlistAuthQuery(ctx *gin.Context) string {
 	return out.Encode()
 }
 
+func httpCredentials(r *http.Request) *auth.Credentials {
+	creds := &auth.Credentials{}
+	creds.FromHTTP(r)
+	return creds
+}
+
 func (s *Server) doAuth(ctx *gin.Context, pathName string) bool {
 	req := &auth.Request{
 		Action:               conf.AuthActionPlayback,
 		Path:                 pathName,
 		Query:                ctx.Request.URL.RawQuery,
 		Protocol:             auth.ProtocolHLS,
-		Credentials:          httpp.Credentials(ctx.Request),
+		Credentials:          httpCredentials(ctx.Request),
 		IP:                   net.ParseIP(ctx.ClientIP()),
 		EnableAskCredentials: true,
 	}
 
-	user, err := s.AuthManager.Authenticate(req)
+	res, err := s.AuthManager.Authenticate(req)
 	if err != nil {
 		if err.AskCredentials {
 			ctx.Header("WWW-Authenticate", `Basic realm="mediamtx"`)
@@ -791,8 +797,8 @@ func (s *Server) doAuth(ctx *gin.Context, pathName string) bool {
 		return false
 	}
 
-	if sx := sessionFromGin(ctx); sx != nil && user != "" {
-		sx.setUser(user)
+	if sx := sessionFromGin(ctx); sx != nil && res != nil && res.User != "" {
+		sx.setUser(res.User)
 	}
 
 	return true

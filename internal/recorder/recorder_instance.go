@@ -30,6 +30,7 @@ type recorderInstance struct {
 	pickRoot          PickRootFunc
 	noteRoot          NoteRootFunc
 	skipTracks        []formatlabel.Label
+	location          *time.Location
 	parent            logger.Writer
 
 	streamID    uuid.UUID
@@ -130,7 +131,11 @@ func (ri *recorderInstance) createSegmentFile(start time.Time) (*os.File, string
 			format = filepath.Join(root, ri.pathFormat2)
 			skip = append(skip, root)
 		}
-		path := recordstore.Path{Start: start}.Encode(format)
+		loc := ri.location
+		if loc == nil {
+			loc = time.Local
+		}
+		path := recordstore.Path{Start: start}.EncodeWithLocation(format, loc)
 		err := osMkdirAll(filepath.Dir(path), 0o755)
 		if err != nil {
 			if ri.failoverRoot(root, err) {

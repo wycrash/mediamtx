@@ -65,6 +65,8 @@ type session struct {
 	outboundRTPPacketsDiscarded *counterdumper.Dumper
 	mutex                       sync.RWMutex
 	user                        string
+	expiresAt                   *time.Time
+	expiryTimer                 *time.Timer
 	userAgent                   string
 	mpegtsDemuxer               *rtsp.MPEGTSDemuxer
 }
@@ -134,6 +136,12 @@ func (s *session) Log(level logger.Level, format string, args ...any) {
 
 // onClose is called by rtspServer.
 func (s *session) onClose(err error) {
+	s.mutex.Lock()
+	if s.expiryTimer != nil {
+		s.expiryTimer.Stop()
+	}
+	s.mutex.Unlock()
+
 	if s.rsession.State() == gortsplib.ServerSessionStatePlay {
 		s.onUnreadHook()
 	}
@@ -143,6 +151,13 @@ func (s *session) onClose(err error) {
 	}
 
 	switch s.rsession.State() {
+	case gortsplib.ServerSessionStateInitial:
+		// the reader was added by onSetup(), but the SETUP request
+		// was then rejected by the library, leaving the session in its initial state.
+		if s.path != nil {
+			s.path.RemoveReader(defs.PathRemoveReaderReq{Author: s})
+		}
+
 	case gortsplib.ServerSessionStatePrePlay, gortsplib.ServerSessionStatePlay:
 		s.path.RemoveReader(defs.PathRemoveReaderReq{Author: s})
 
@@ -174,7 +189,7 @@ func (s *session) onAnnounce(c *conn, ctx *gortsplib.ServerHandlerOnAnnounceCtx)
 	// CustomVerifyFunc prevents hashed credentials from working.
 	// Use it only when strictly needed.
 	var customVerifyFunc func(expectedUser, expectedPass string) bool
-	if slices.Contains(c.authMethods, rtspauth.VerifyMethodDigestMD5) {
+	if slices.Contains(c.authMethods, rtspauth.MethodDigestMD5) {
 		customVerifyFunc = func(expectedUser, expectedPass string) bool {
 			return c.rconn.VerifyCredentials(ctx.Request, expectedUser, expectedPass)
 		}
@@ -213,7 +228,11 @@ func (s *session) onAnnounce(c *conn, ctx *gortsplib.ServerHandlerOnAnnounceCtx)
 	s.pathConf = res.Conf
 
 	s.mutex.Lock()
-	s.user = res.User
+	s.user = res.AuthRes.User
+	s.expiresAt = res.AuthRes.ExpiresAt
+	if s.expiresAt != nil {
+		s.expiryTimer = time.AfterFunc(time.Until(*s.expiresAt), s.Close)
+	}
 	s.userAgent = userAgent
 	s.mutex.Unlock()
 
@@ -247,7 +266,7 @@ func (s *session) onSetup(c *conn, ctx *gortsplib.ServerHandlerOnSetupCtx,
 	// CustomVerifyFunc prevents hashed credentials from working.
 	// Use it only when strictly needed.
 	var customVerifyFunc func(expectedUser, expectedPass string) bool
-	if slices.Contains(c.authMethods, rtspauth.VerifyMethodDigestMD5) {
+	if slices.Contains(c.authMethods, rtspauth.MethodDigestMD5) {
 		customVerifyFunc = func(expectedUser, expectedPass string) bool {
 			return c.rconn.VerifyCredentials(ctx.Request, expectedUser, expectedPass)
 		}
@@ -310,7 +329,11 @@ func (s *session) onSetup(c *conn, ctx *gortsplib.ServerHandlerOnSetupCtx,
 		s.path = res.Path
 
 		s.mutex.Lock()
-		s.user = res.User
+		s.user = res.AuthRes.User
+		s.expiresAt = res.AuthRes.ExpiresAt
+		if s.expiresAt != nil {
+			s.expiryTimer = time.AfterFunc(time.Until(*s.expiresAt), s.Close)
+		}
 		s.userAgent = userAgent
 		s.mutex.Unlock()
 
@@ -369,7 +392,7 @@ func (s *session) onRecord(_ *gortsplib.ServerHandlerOnRecordCtx) (*base.Respons
 					Desc:          desc,
 					UseRTPPackets: false,
 					ReplaceNTP:    true,
-					ConfToCompare: s.pathConf,
+					ConfToMatch:   s.pathConf,
 					AccessRequest: defs.PathAccessRequest{
 						Name:     s.rsession.Path()[1:],
 						Query:    s.rsession.Query(),
@@ -416,7 +439,7 @@ func (s *session) onRecord(_ *gortsplib.ServerHandlerOnRecordCtx) (*base.Respons
 		Desc:          s.rsession.AnnouncedDescription(),
 		UseRTPPackets: true,
 		ReplaceNTP:    !s.pathConf.UseAbsoluteTimestamp,
-		ConfToCompare: s.pathConf,
+		ConfToMatch:   s.pathConf,
 		AccessRequest: defs.PathAccessRequest{
 			Name:      s.rsession.Path()[1:],
 			Query:     s.rsession.Query(),
@@ -516,6 +539,24 @@ func (s *session) apiItem() *defs.APIRTSPSession {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 
+	transport := s.rsession.Transport()
+
+	transportProtocol := func() *string {
+		if transport == nil {
+			return nil
+		}
+		v := transport.Protocol.String()
+		return &v
+	}()
+
+	transportProfile := func() *string {
+		if transport == nil {
+			return nil
+		}
+		v := profileLabel(transport.Profile)
+		return &v
+	}()
+
 	return &defs.APIRTSPSession{
 		ID:         s.uuid,
 		Created:    s.created,
@@ -540,25 +581,14 @@ func (s *session) apiItem() *defs.APIRTSPSession {
 			}
 			return ""
 		}(),
-		Query:     s.rsession.Query(),
-		User:      s.user,
-		UserAgent: s.userAgent,
-		Transport: func() *string {
-			transport := s.rsession.Transport()
-			if transport == nil {
-				return nil
-			}
-			v := transport.Protocol.String()
-			return &v
-		}(),
-		Profile: func() *string {
-			transport := s.rsession.Transport()
-			if transport == nil {
-				return nil
-			}
-			v := profileLabel(transport.Profile)
-			return &v
-		}(),
+		Query:             s.rsession.Query(),
+		User:              s.user,
+		ExpiresAt:         s.expiresAt,
+		UserAgent:         s.userAgent,
+		TransportProtocol: transportProtocol,
+		TransportProfile:  transportProfile,
+		Transport:         transportProtocol,
+		Profile:           transportProfile,
 		Conns: func() []uuid.UUID {
 			ret := []uuid.UUID{}
 

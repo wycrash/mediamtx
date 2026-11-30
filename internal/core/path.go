@@ -36,8 +36,8 @@ func emptyTimer() *time.Timer {
 
 type pathParent interface {
 	logger.Writer
-	setPathReady(*path)
-	setPathNotReady(*path)
+	setPathAvailable(*path)
+	setPathNotAvailable(*path)
 	closePathIfIdle(*path)
 	removePath(*path)
 	AddReader(req defs.PathAddReaderReq) (*defs.PathAddReaderRes, error)
@@ -75,6 +75,14 @@ type pathAPIPathsGetReq struct {
 	res  chan pathAPIPathsGetRes
 }
 
+type pathAPIReadersListRes struct {
+	readers []defs.APIPathReader
+}
+
+type pathAPIReadersListReq struct {
+	res chan pathAPIReadersListRes
+}
+
 type pathAPIForwardDestsListRes struct {
 	path *path
 	err  error
@@ -108,28 +116,29 @@ type pathAPIStaticSourcesGetReq struct {
 }
 
 type path struct {
-	parentCtx         context.Context
-	logLevel          conf.LogLevel
-	dumpPackets       bool
-	rtspAddress       string
-	readTimeout       conf.Duration
-	writeTimeout      conf.Duration
-	writeQueueSize    int
-	udpReadBufferSize uint
-	udpMaxPayloadSize int
-	rtpMaxPayloadSize int
-	supportsIPv6      bool
-	conf              *conf.Path
-	name              string
-	matches           []string
-	wg                *sync.WaitGroup
-	externalCmdPool   *externalcmd.Pool
-	storage           *storage.Registry
-	parent            pathParent
+	parentCtx          context.Context
+	logLevel           conf.LogLevel
+	dumpPackets        bool
+	rtspAddress        string
+	readTimeout        conf.Duration
+	writeTimeout       conf.Duration
+	writeQueueSize     int
+	udpReadBufferSize  uint
+	udpWriteBufferSize uint
+	udpMaxPayloadSize  int
+	rtspEncryption     conf.Encryption
+	supportsIPv6       bool
+	conf               *conf.Path
+	name               string
+	matches            []string
+	wg                 *sync.WaitGroup
+	externalCmdPool    *externalcmd.Pool
+	storage            *storage.Registry
+	parent             pathParent
 
 	// accessed by pathManager only
-	ready    bool
-	confName string
+	available bool
+	confName  string
 
 	ctx                            context.Context
 	ctxCancel                      func()
@@ -164,6 +173,7 @@ type path struct {
 	chAddReader               chan defs.PathAddReaderReq
 	chRemoveReader            chan defs.PathRemoveReaderReq
 	chAPIPathsGet             chan pathAPIPathsGetReq
+	chAPIReadersList          chan pathAPIReadersListReq
 	chAPIStaticSourcesGet     chan pathAPIStaticSourcesGetReq
 
 	// out
@@ -190,6 +200,7 @@ func (pa *path) initialize() {
 	pa.chAddReader = make(chan defs.PathAddReaderReq)
 	pa.chRemoveReader = make(chan defs.PathRemoveReaderReq)
 	pa.chAPIPathsGet = make(chan pathAPIPathsGetReq)
+	pa.chAPIReadersList = make(chan pathAPIReadersListReq)
 	pa.chAPIStaticSourcesGet = make(chan pathAPIStaticSourcesGetReq)
 	pa.done = make(chan struct{})
 
@@ -251,18 +262,20 @@ func (pa *path) run() {
 		pa.source = &sourceRedirect{}
 	} else if pa.conf.HasStaticSource() {
 		pa.source = &staticsources.Handler{
-			Conf:              pa.conf,
-			LogLevel:          pa.logLevel,
-			DumpPackets:       pa.dumpPackets,
-			ReadTimeout:       pa.readTimeout,
-			WriteTimeout:      pa.writeTimeout,
-			WriteQueueSize:    pa.writeQueueSize,
-			UDPReadBufferSize: pa.udpReadBufferSize,
-			RTPMaxPayloadSize: pa.rtpMaxPayloadSize,
-			SupportsIPv6:      pa.supportsIPv6,
-			Matches:           pa.matches,
-			PathManager:       pa.parent,
-			Parent:            pa,
+			Conf:               pa.conf,
+			LogLevel:           pa.logLevel,
+			DumpPackets:        pa.dumpPackets,
+			ReadTimeout:        pa.readTimeout,
+			WriteTimeout:       pa.writeTimeout,
+			WriteQueueSize:     pa.writeQueueSize,
+			UDPReadBufferSize:  pa.udpReadBufferSize,
+			UDPWriteBufferSize: pa.udpWriteBufferSize,
+			UDPMaxPayloadSize:  pa.udpMaxPayloadSize,
+			RTSPEncryption:     pa.rtspEncryption,
+			SupportsIPv6:       pa.supportsIPv6,
+			Matches:            pa.matches,
+			PathManager:        pa.parent,
+			Parent:             pa,
 		}
 		pa.source.(*staticsources.Handler).Initialize()
 
@@ -404,6 +417,9 @@ func (pa *path) runInner() error {
 
 		case req := <-pa.chAPIPathsGet:
 			pa.doAPIPathsGet(req)
+
+		case req := <-pa.chAPIReadersList:
+			pa.doAPIReadersList(req)
 
 		case req := <-pa.chAPIStaticSourcesGet:
 			pa.doAPIStaticSourcesGet(req)
@@ -711,11 +727,37 @@ func (pa *path) doAPIStaticSourcesGet(req pathAPIStaticSourcesGetReq) {
 	req.res <- pathAPIStaticSourcesGetRes{data: source.APIItem()}
 }
 
+func (pa *path) apiReaders() []defs.APIPathReader {
+	ret := make([]defs.APIPathReader, 0, len(pa.readers))
+
+	for r := range pa.readers {
+		desc := *r.APIReaderDescribe()
+		if desc.Type != defs.APIPathReaderTypeHidden {
+			ret = append(ret, desc)
+		}
+	}
+
+	sort.Slice(ret, func(i, j int) bool {
+		if ret[i].Type != ret[j].Type {
+			return ret[i].Type < ret[j].Type
+		}
+		return ret[i].ID < ret[j].ID
+	})
+
+	return ret
+}
+
+func (pa *path) doAPIReadersList(req pathAPIReadersListReq) {
+	req.res <- pathAPIReadersListRes{readers: pa.apiReaders()}
+}
+
 func (pa *path) doAPIPathsGet(req pathAPIPathsGetReq) {
 	var outDesc *description.Session
 	if pa.isAvailable() {
 		outDesc = pa.stream.OutDescCopy()
 	}
+
+	readers := pa.apiReaders()
 
 	req.res <- pathAPIPathsGetRes{
 		data: &defs.APIPath{
@@ -746,6 +788,7 @@ func (pa *path) doAPIPathsGet(req pathAPIPathsGetReq) {
 				v := pa.onlineTime
 				return &v
 			}(),
+			Recording: pa.recorder != nil,
 			Source: func() *defs.APIPathSource {
 				if pa.source == nil {
 					return nil
@@ -783,6 +826,7 @@ func (pa *path) doAPIPathsGet(req pathAPIPathsGetReq) {
 				}
 				return pa.stream.InboundFramesInError()
 			}(),
+			ForwardDestCount: uint64(len(pa.conf.Forward)),
 			BytesReceived: func() uint64 {
 				if !pa.isAvailable() {
 					return 0
@@ -795,25 +839,8 @@ func (pa *path) doAPIPathsGet(req pathAPIPathsGetReq) {
 				}
 				return pa.stream.OutboundBytes()
 			}(),
-			Readers: func() []defs.APIPathReader {
-				ret := make([]defs.APIPathReader, 0, len(pa.readers))
-
-				for r := range pa.readers {
-					desc := *r.APIReaderDescribe()
-					if desc.Type != defs.APIPathReaderTypeHidden {
-						ret = append(ret, desc)
-					}
-				}
-
-				sort.Slice(ret, func(i, j int) bool {
-					if ret[i].Type != ret[j].Type {
-						return ret[i].Type < ret[j].Type
-					}
-					return ret[i].ID < ret[j].ID
-				})
-
-				return ret
-			}(),
+			ReaderCount: uint64(len(readers)),
+			Readers:     readers,
 		},
 	}
 }
@@ -950,20 +977,22 @@ func (pa *path) setAvailable(
 	desc *description.Session,
 	replaceNTP bool,
 ) error {
-	pa.stream = &stream.Stream{
+	strm := &stream.Stream{
 		OrigDesc:              desc,
 		AlwaysAvailable:       pa.conf.AlwaysAvailable,
 		AlwaysAvailableTracks: pa.conf.AlwaysAvailableTracks,
 		AlwaysAvailableFile:   pa.conf.AlwaysAvailableFile,
 		WriteQueueSize:        pa.writeQueueSize,
-		RTPMaxPayloadSize:     pa.rtpMaxPayloadSize,
+		UDPMaxPayloadSize:     pa.udpMaxPayloadSize,
+		RTSPEncryption:        pa.rtspEncryption,
 		ReplaceNTP:            replaceNTP,
 		Parent:                pa,
 	}
-	err := pa.stream.Initialize()
+	err := strm.Initialize()
 	if err != nil {
 		return err
 	}
+	pa.stream = strm
 
 	pa.availableTime = time.Now()
 
@@ -997,7 +1026,7 @@ func (pa *path) setAvailable(
 		pa.Log(logger.Info, "stream is available and online, %s", defs.MediasInfo(pa.stream.OrigDesc.Medias))
 	}
 
-	pa.parent.setPathReady(pa)
+	pa.parent.setPathAvailable(pa)
 
 	return nil
 }
@@ -1017,7 +1046,7 @@ func (pa *path) consumeOnHoldRequests() {
 }
 
 func (pa *path) setNotAvailable() {
-	pa.parent.setPathNotReady(pa)
+	pa.parent.setPathNotAvailable(pa)
 	pa.setOffline()
 
 	for r := range pa.readers {
@@ -1079,8 +1108,9 @@ func (pa *path) startRecording() {
 				env := pa.ExternalCmdEnv()
 				env["MTX_SEGMENT_PATH"] = segmentPath
 
-				pa.Log(logger.Info, "runOnRecordSegmentCreate command launched")
 				cmd := &externalcmd.Cmd{
+					Label:   "runOnRecordSegmentCreate",
+					Parent:  pa,
 					Pool:    pa.externalCmdPool,
 					Cmdstr:  pa.conf.RunOnRecordSegmentCreate,
 					Restart: false,
@@ -1097,8 +1127,9 @@ func (pa *path) startRecording() {
 				env["MTX_SEGMENT_PATH"] = segmentPath
 				env["MTX_SEGMENT_DURATION"] = strconv.FormatFloat(segmentDuration.Seconds(), 'f', -1, 64)
 
-				pa.Log(logger.Info, "runOnRecordSegmentComplete command launched")
 				cmd := &externalcmd.Cmd{
+					Label:   "runOnRecordSegmentComplete",
+					Parent:  pa,
 					Pool:    pa.externalCmdPool,
 					Cmdstr:  pa.conf.RunOnRecordSegmentComplete,
 					Restart: false,
@@ -1265,6 +1296,18 @@ func (pa *path) APIPathsGet(req pathAPIPathsGetReq) (*defs.APIPath, error) {
 	case pa.chAPIPathsGet <- req:
 		res := <-req.res
 		return res.data, res.err
+
+	case <-pa.ctx.Done():
+		return nil, fmt.Errorf("terminated")
+	}
+}
+
+func (pa *path) APIReadersList() ([]defs.APIPathReader, error) {
+	req := pathAPIReadersListReq{res: make(chan pathAPIReadersListRes)}
+	select {
+	case pa.chAPIReadersList <- req:
+		res := <-req.res
+		return res.readers, nil
 
 	case <-pa.ctx.Done():
 		return nil, fmt.Errorf("terminated")

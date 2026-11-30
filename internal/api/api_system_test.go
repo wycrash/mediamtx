@@ -1,4 +1,4 @@
-package api //nolint:revive
+package api_test
 
 import (
 	"errors"
@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/test"
@@ -18,7 +19,7 @@ import (
 func TestSystemRestart(t *testing.T) {
 	restarted := make(chan struct{})
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -45,7 +46,7 @@ func TestSystemRestart(t *testing.T) {
 }
 
 func TestSystemUpgradeGet(t *testing.T) {
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -78,7 +79,7 @@ func TestSystemUpgradeGet(t *testing.T) {
 }
 
 func TestSystemUpgradeGetNoVersions(t *testing.T) {
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -107,7 +108,7 @@ func TestSystemUpgradeGetNoVersions(t *testing.T) {
 }
 
 func TestSystemUpgradeGetUnofficial(t *testing.T) {
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -139,7 +140,7 @@ func TestSystemUpgradePostAppliesAndRestarts(t *testing.T) {
 	restarted := make(chan struct{})
 	var upgraded atomic.Bool
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -185,7 +186,7 @@ func TestSystemUpgradePostAppliesAndRestarts(t *testing.T) {
 func TestSystemUpgradePostUpToDateDoesNotRestart(t *testing.T) {
 	restarted := make(chan struct{})
 
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -222,7 +223,7 @@ func TestSystemUpgradePostUpToDateDoesNotRestart(t *testing.T) {
 }
 
 func TestSystemUpgradePostError(t *testing.T) {
-	api := API{
+	api := api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),

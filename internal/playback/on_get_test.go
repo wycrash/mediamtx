@@ -2,6 +2,7 @@ package playback
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -25,6 +26,8 @@ import (
 )
 
 func writeSegment1(t *testing.T, fpath string) {
+	t.Helper()
+
 	init := fmp4.Init{
 		Tracks: []*fmp4.InitTrack{
 			{
@@ -104,6 +107,8 @@ func writeSegment1(t *testing.T, fpath string) {
 }
 
 func writeSegment2(t *testing.T, fpath string) {
+	t.Helper()
+
 	init := fmp4.Init{
 		Tracks: []*fmp4.InitTrack{
 			{
@@ -193,6 +198,8 @@ func writeSegment2(t *testing.T, fpath string) {
 }
 
 func writeSegment3(t *testing.T, fpath string) {
+	t.Helper()
+
 	init := fmp4.Init{
 		Tracks: []*fmp4.InitTrack{
 			{
@@ -1137,4 +1144,67 @@ func TestMuxAvailableSegmentsGluesBrokenFirst(t *testing.T) {
 	var p2 pmp4.Presentation
 	require.NoError(t, p2.Unmarshal(bytes.NewReader(glued.Bytes())))
 	require.Equal(t, 10, len(p2.Tracks[0].Samples), "archive download must include every readable segment in the window")
+}
+
+func TestOnGetCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "2008-11-07_11-22-00-500000.mp4")
+	writeSegment1(t, fpath)
+
+	segments := []*recordstore.Segment{{
+		Fpath: fpath,
+		Start: time.Date(2008, 11, 7, 11, 22, 0, 500000000, time.Local),
+	}}
+
+	for _, ca := range []string{"fmp4", "mp4"} {
+		t.Run(ca, func(t *testing.T) {
+			var buf bytes.Buffer
+			var m muxer
+			if ca == "mp4" {
+				m = &muxerMP4{w: &buf}
+			} else {
+				m = &muxerFMP4{w: &buf}
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			err := seekAndMux(ctx, conf.RecordFormatFMP4, segments,
+				segments[0].Start.Add(31*time.Second), 3*time.Second, m, false)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Zero(t, buf.Len())
+		})
+	}
+}
+
+type cancelOnWrite struct {
+	bytes.Buffer
+	cancel func()
+}
+
+func (w *cancelOnWrite) Write(p []byte) (int, error) {
+	w.cancel()
+	return w.Buffer.Write(p)
+}
+
+// with format=mp4, sample payloads are read while the file is being written.
+func TestOnGetCanceledContextDuringMP4Write(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "2008-11-07_11-22-00-500000.mp4")
+	writeSegment1(t, fpath)
+
+	segments := []*recordstore.Segment{{
+		Fpath: fpath,
+		Start: time.Date(2008, 11, 7, 11, 22, 0, 500000000, time.Local),
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := &cancelOnWrite{cancel: cancel}
+	m := &muxerMP4{w: w}
+
+	err := seekAndMux(ctx, conf.RecordFormatFMP4, segments,
+		segments[0].Start.Add(31*time.Second), 3*time.Second, m, false)
+	require.ErrorIs(t, err, context.Canceled)
 }
