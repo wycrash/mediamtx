@@ -95,7 +95,7 @@ func TestConfFromFile(t *testing.T) {
 			Forward:                    conf.Forward{},
 			AlwaysAvailableTracks:      []conf.AlwaysAvailableTrack{},
 			AlwaysAvailableRecorded:    true,
-			RecordPath:                 "./recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z",
+			RecordPath:                 "%path/%Y-%m-%d_%H-%M-%S-%f_%z",
 			RecordFormat:               conf.RecordFormatFMP4,
 			RecordPartDuration:         conf.Duration(1 * time.Second),
 			RecordMaxPartSize:          50 * 1024 * 1024,
@@ -104,7 +104,7 @@ func TestConfFromFile(t *testing.T) {
 			RecordDeleteAfter:          86400000000000,
 			RecordSkipTracks:           conf.RecordSkipTracks{},
 			WebRTCSkipTracks:           conf.WebRTCSkipTracks{},
-			HLSVariant:                 conf.HLSVariant(gohlslib.MuxerVariantLowLatency),
+			HLSVariant:                 conf.HLSVariant(gohlslib.MuxerVariantFMP4),
 			RTSPUDPSourcePortRange:     []uint{32768, 60999},
 			MoQTransport:               conf.MoQTransportQUIC,
 			WHEPSTUNGatherTimeout:      5 * conf.Duration(time.Second),
@@ -1227,6 +1227,7 @@ func TestConfErrors(t *testing.T) {
 		{
 			"hlsSegmentCount not validated when HLS is disabled",
 			"hls: no\n" +
+				"compatAPI: no\n" +
 				"hlsVariant: lowLatency\n" +
 				"hlsSegmentCount: 1\n",
 			"",

@@ -414,7 +414,7 @@ func (pconf *Path) setDefaults() {
 	pconf.AlwaysAvailableRecorded = true
 
 	// Record
-	pconf.RecordPath = "./recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z"
+	pconf.RecordPath = "%path/%Y-%m-%d_%H-%M-%S-%f_%z"
 	pconf.RecordFormat = RecordFormatFMP4
 	pconf.RecordPartDuration = Duration(1 * time.Second)
 	pconf.RecordMaxPartSize = 50 * 1024 * 1024
@@ -423,7 +423,7 @@ func (pconf *Path) setDefaults() {
 	pconf.RecordDeleteAfter = 24 * 3600 * Duration(time.Second)
 
 	// HLS
-	pconf.HLSVariant = HLSVariant(gohlslib.MuxerVariantLowLatency)
+	pconf.HLSVariant = HLSVariant(gohlslib.MuxerVariantFMP4)
 
 	// Publisher source
 	pconf.OverridePublisher = true

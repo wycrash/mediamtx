@@ -35,7 +35,7 @@ func TestCoreFatalError(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			service := name
-			config := name + "Address: 127.0.0.1:0\n"
+			config := name + "Address: 127.0.0.1:0\ncompatAPI: no\n"
 			switch name {
 			case "rtsp":
 				config += "rtspTransports: [tcp]\n"
@@ -48,7 +48,8 @@ func TestCoreFatalError(t *testing.T) {
 			case "webrtc":
 				config += "webrtcLocalUDPAddress: 127.0.0.1:0\n"
 			case "moq":
-				config = "moqHTTP2Address: 127.0.0.1:0\n" +
+				config = "compatAPI: no\n" +
+					"moqHTTP2Address: 127.0.0.1:0\n" +
 					"moqHTTP3Address: 127.0.0.1:0\n" +
 					"moqQUICAddress: 127.0.0.1:0\n"
 			}

@@ -20,7 +20,7 @@ func TestConfPersistAPIDoesNotBlockResponse(t *testing.T) {
 		"apiAddress: 127.0.0.1:19997\n"+
 		"rtsp: no\n"+
 		"rtmp: no\n"+
-		"hls: no\n"+
+		"hls: no\ncompatAPI: no\n"+
 		"webrtc: no\n"+
 		"srt: no\n"+
 		"moq: no\n"), 0o644)
@@ -83,7 +83,7 @@ func TestConfPersistAPI(t *testing.T) {
 		"apiAddress: 127.0.0.1:19997\n" +
 		"rtsp: no\n" +
 		"rtmp: no\n" +
-		"hls: no\n" +
+		"hls: no\ncompatAPI: no\n" +
 		"webrtc: no\n" +
 		"srt: no\n" +
 		"moq: no\n" +

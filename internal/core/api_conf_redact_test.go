@@ -23,6 +23,7 @@ func newConfigAPI(t *testing.T, config string) (*core.Core, *http.Client) {
 rtsp: no
 rtmp: no
 hls: no
+compatAPI: no
 webrtc: no
 srt: no
 moq: no

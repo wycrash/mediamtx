@@ -72,7 +72,8 @@ func TestPathRecordAlwaysAvailableRecorded(t *testing.T) {
 	recDir := filepath.Join(dir, "mystream")
 
 	p, ok := newInstance(t,
-		"record: yes\n"+
+		"compatAPI: no\n"+
+			"record: yes\n"+
 			"recordPath: "+filepath.Join(dir, "%path/%Y-%m-%d_%H-%M-%S-%f")+"\n"+
 			"paths:\n"+
 			"  mystream:\n"+
@@ -116,7 +117,8 @@ func TestPathRecordAlwaysAvailableRecordedStaticSource(t *testing.T) {
 	recDir := filepath.Join(dir, "mystream")
 
 	p, ok := newInstance(t,
-		"recordPath: "+filepath.Join(dir, "%path/%Y-%m-%d_%H-%M-%S-%f")+"\n"+
+		"compatAPI: no\n"+
+			"recordPath: "+filepath.Join(dir, "%path/%Y-%m-%d_%H-%M-%S-%f")+"\n"+
 			"paths:\n"+
 			"  feeder:\n"+
 			"  mystream:\n"+
@@ -168,7 +170,8 @@ func TestPathRecordAlwaysAvailableRecordedReloadWhileOffline(t *testing.T) {
 	recDir := filepath.Join(dir, "mystream")
 
 	p, ok := newInstance(t,
-		"api: yes\n"+
+		"compatAPI: no\n"+
+			"api: yes\n"+
 			"recordPath: "+filepath.Join(dir, "%path/%Y-%m-%d_%H-%M-%S-%f")+"\n"+
 			"paths:\n"+
 			"  feeder:\n"+

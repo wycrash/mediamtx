@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -29,7 +30,10 @@ func newPathListClient(tb testing.TB, names ...string) *http.Client {
 		paths[name] = &defs.APIPath{Name: name}
 	}
 
-	socketPath := filepath.Join(tb.TempDir(), "api.sock")
+	socketDir, err := os.MkdirTemp("", "mtx-")
+	require.NoError(tb, err)
+	tb.Cleanup(func() { os.RemoveAll(socketDir) })
+	socketPath := filepath.Join(socketDir, "api.sock")
 	a := api.API{
 		Address:      "unix://" + socketPath,
 		ReadTimeout:  conf.Duration(10 * time.Second),

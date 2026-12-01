@@ -57,7 +57,7 @@ func TestPathRunOnDemand(t *testing.T) {
 			onUnDemand := filepath.Join(t.TempDir(), "on_undemand")
 
 			p1, ok := newInstance(t, fmt.Sprintf("rtmp: no\n"+
-				"hls: no\n"+
+				"hls: no\ncompatAPI: no\n"+
 				"webrtc: no\n"+
 				"paths:\n"+
 				"  '~^(on)demand$':\n"+
@@ -273,7 +273,7 @@ func TestPathRunOnAvailable(t *testing.T) {
 
 	func() {
 		p, ok := newInstance(t, fmt.Sprintf("rtmp: no\n"+
-			"hls: no\n"+
+			"hls: no\ncompatAPI: no\n"+
 			"webrtc: no\n"+
 			"paths:\n"+
 			"  ~te(st):\n"+
@@ -346,7 +346,7 @@ func TestPathRunOnAvailableQueryInjection(t *testing.T) {
 	} {
 		t.Run(ca.name, func(t *testing.T) {
 			p, ok := newInstance(t, fmt.Sprintf(
-				"rtmp: no\nhls: no\nwebrtc: no\npaths:\n  test:\n    runOnAvailable: %s\n",
+				"rtmp: no\nhls: no\ncompatAPI: no\nwebrtc: no\npaths:\n  test:\n    runOnAvailable: %s\n",
 				ca.cmdstr))
 			require.Equal(t, true, ok)
 			defer p.Close()
@@ -372,7 +372,7 @@ func TestPathRunOnOnline(t *testing.T) {
 
 	func() {
 		p, ok := newInstance(t, fmt.Sprintf("rtmp: no\n"+
-			"hls: no\n"+
+			"hls: no\ncompatAPI: no\n"+
 			"webrtc: no\n"+
 			"paths:\n"+
 			"  test:\n"+
@@ -797,7 +797,7 @@ func TestPathMaxReaders(t *testing.T) {
 func TestPathRecord(t *testing.T) {
 	dir := t.TempDir()
 
-	p, ok := newInstance(t, "api: yes\n"+
+	p, ok := newInstance(t, "api: yes\ncompatAPI: no\n"+
 		"record: yes\n"+
 		"recordPath: "+filepath.Join(dir, "%path/%Y-%m-%d_%H-%M-%S-%f")+"\n"+
 		"paths:\n"+

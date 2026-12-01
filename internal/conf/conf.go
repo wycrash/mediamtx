@@ -545,6 +545,7 @@ func (conf *Conf) setDefaults() {
 	conf.PlaybackAllowOrigins = []string{"*"}
 
 	// Compat API
+	conf.CompatAPI = true
 	conf.CompatAPIAddress = ":8877"
 	conf.CompatAPIServerKey = "server.key"
 	conf.CompatAPIServerCert = "server.crt"

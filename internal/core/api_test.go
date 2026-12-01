@@ -424,7 +424,7 @@ func TestAPIConfigGlobalPatchApplyError(t *testing.T) {
 func TestAPIConfigGlobalPatchApplyErrorWithServerRestart(t *testing.T) {
 	p, ok := newInstance(t, "api: yes\n"+
 		"rtmp: no\n"+
-		"hls: no\n"+
+		"hls: no\ncompatAPI: no\n"+
 		"webrtc: no\n"+
 		"srt: no\n"+
 		"moq: no\n")
@@ -502,7 +502,7 @@ func TestAPIConfigReloadConcurrentWrites(t *testing.T) {
 	p, ok := newInstance(t, "api: yes\n"+
 		"rtsp: no\n"+
 		"rtmp: no\n"+
-		"hls: no\n"+
+		"hls: no\ncompatAPI: no\n"+
 		"webrtc: no\n"+
 		"srt: no\n"+
 		"moq: no\n"+
@@ -1419,6 +1419,10 @@ func TestAPIProtocolKick(t *testing.T) {
 					"rtspEncryption: strict\n" +
 					"rtspServerCert: " + serverCertFpath + "\n" +
 					"rtspServerKey: " + serverKeyFpath + "\n"
+			}
+
+			if ca == "hls" {
+				cnf += "hlsVariant: lowLatency\n"
 			}
 
 			cnf += "paths:\n" +

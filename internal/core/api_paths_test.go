@@ -18,7 +18,7 @@ import (
 )
 
 func TestAPIPathsGetRecording(t *testing.T) {
-	config := "api: yes\nrtspTransports: [tcp]\nrtmp: no\nhls: no\nwebrtc: no\nsrt: no\nmoq: no\n" +
+	config := "api: yes\nrtspTransports: [tcp]\nrtmp: no\nhls: no\ncompatAPI: no\nwebrtc: no\nsrt: no\nmoq: no\n" +
 		"paths:\n" +
 		"  mystream:\n" +
 		"    alwaysAvailable: yes\n" +

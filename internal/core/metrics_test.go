@@ -510,11 +510,12 @@ moq_sessions_outbound_bytes 0
 
 	t.Run("servers disabled", func(t *testing.T) {
 		httpRequest(t, hc, http.MethodPatch, "http://localhost:9997/v3/config/global/patch", map[string]any{
-			"rtsp":   false,
-			"rtmp":   false,
-			"srt":    false,
-			"hls":    false,
-			"webrtc": false,
+			"rtsp":      false,
+			"rtmp":      false,
+			"srt":       false,
+			"hls":       false,
+			"compatAPI": false,
+			"webrtc":    false,
 		}, nil)
 
 		time.Sleep(500 * time.Millisecond)

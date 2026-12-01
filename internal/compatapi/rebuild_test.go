@@ -213,13 +213,19 @@ func TestAPIIndexRebuildDoesNotScanOtherPaths(t *testing.T) {
 		}
 	}
 
+	var mu sync.Mutex
+	var logs []string
 	s := &Server{
 		Address:      "127.0.0.1:0",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
 		PathConfs:    pathConfs,
 		AuthManager:  test.NilAuthManager,
-		Parent:       test.NilLogger,
+		Parent: test.Logger(func(_ logger.Level, format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		}),
 	}
 	require.NoError(t, s.Initialize())
 	defer s.Close()
@@ -232,13 +238,9 @@ func TestAPIIndexRebuildDoesNotScanOtherPaths(t *testing.T) {
 		return s.Index.NeedsRebuildCount() == 0 && s.Index.SegmentCount() >= 2
 	}, 5*time.Second, 20*time.Millisecond)
 
-	var mu sync.Mutex
-	var logs []string
-	s.Parent = test.Logger(func(_ logger.Level, format string, args ...any) {
-		mu.Lock()
-		logs = append(logs, fmt.Sprintf(format, args...))
-		mu.Unlock()
-	})
+	mu.Lock()
+	logs = nil
+	mu.Unlock()
 
 	_, err := s.APIIndexRebuild("cam1")
 	require.NoError(t, err)

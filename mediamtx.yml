@@ -728,7 +728,7 @@ pathDefaults:
   # * fmp4 - uses fragmented MP4 segments, more efficient.
   # * lowLatency - uses Low-Latency HLS.
   # Can be overridden per path in "paths".
-  hlsVariant: mpegts
+  hlsVariant: fmp4
 
   ###############################################
   # Default path settings -> WebRTC
